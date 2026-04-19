@@ -108,7 +108,7 @@ class CWMApp {
       stats: { totalWorkspaces: 0, totalSessions: 0, runningSessions: 0, activeWorkspace: null },
       notifications: [],
       sidebarOpen: false,
-      projectsCollapsed: false,
+      projectsCollapsed: localStorage.getItem('cwm_projectsCollapsed') !== 'false',
       docs: null,
       docsRawMode: false,
       hiddenSessions: new Set(JSON.parse(localStorage.getItem('cwm_hiddenSessions') || '[]')),
@@ -459,6 +459,25 @@ class CWMApp {
       resourcesBody: document.getElementById('resources-body'),
       resourcesRefreshBtn: document.getElementById('resources-refresh-btn'),
 
+      // Brain
+      brainPanel: document.getElementById('brain-panel'),
+      brainCanvasWrap: document.getElementById('brain-canvas-wrap'),
+      brainLoading: document.getElementById('brain-loading'),
+      brainInspector: document.getElementById('brain-inspector'),
+      brainMeta: document.getElementById('brain-meta'),
+      brainStatObs: document.getElementById('brain-stat-obs'),
+      brainStatSumm: document.getElementById('brain-stat-summ'),
+      brainStatSdk: document.getElementById('brain-stat-sdk'),
+      brainStatPrompts: document.getElementById('brain-stat-prompts'),
+      brainCountProject: document.getElementById('brain-count-project'),
+      brainCountSession: document.getElementById('brain-count-session'),
+      brainCountFile: document.getElementById('brain-count-file'),
+      brainRefreshBtn: document.getElementById('brain-refresh-btn'),
+      brainChatForm: document.getElementById('brain-chat-form'),
+      brainChatInput: document.getElementById('brain-chat-input'),
+      brainChatOutput: document.getElementById('brain-chat-output'),
+      brainChatSubmit: document.getElementById('brain-chat-submit'),
+
       // Subagent tracking
       detailSubagents: document.getElementById('detail-subagents'),
       detailSubagentCount: document.getElementById('detail-subagent-count'),
@@ -588,6 +607,14 @@ class CWMApp {
     // Projects toggle
     if (this.els.projectsToggle) {
       this.els.projectsToggle.addEventListener('click', () => this.toggleProjectsPanel());
+      // Apply persisted collapsed state on boot (default collapsed)
+      if (this.els.projectsList) {
+        this.els.projectsList.hidden = this.state.projectsCollapsed;
+      }
+      const initSvg = this.els.projectsToggle.querySelector('svg');
+      if (initSvg && this.state.projectsCollapsed) {
+        initSvg.style.transform = 'rotate(-90deg)';
+      }
     }
 
     // Projects search/filter
@@ -785,6 +812,22 @@ class CWMApp {
     // Resources refresh
     if (this.els.resourcesRefreshBtn) {
       this.els.resourcesRefreshBtn.addEventListener('click', () => this.refreshResources());
+    }
+
+    // Brain refresh
+    if (this.els.brainRefreshBtn) {
+      this.els.brainRefreshBtn.addEventListener('click', () => this.loadBrainGraph({ force: true }));
+    }
+    // Brain filter checkboxes
+    document.querySelectorAll('.brain-filter input[type="checkbox"]').forEach(cb => {
+      cb.addEventListener('change', () => this.applyBrainFilters());
+    });
+    // Brain chat form
+    if (this.els.brainChatForm) {
+      this.els.brainChatForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        this.askBrain(this.els.brainChatInput.value);
+      });
     }
 
     // Conflict Center
@@ -3615,12 +3658,12 @@ class CWMApp {
       { key: 'autoTrustDialogs', label: 'Auto-accept Trust Dialogs', description: 'Automatically accept safe trust/permission prompts in terminals. Dangerous prompts (delete, credentials) are never auto-accepted.', category: 'Automation' },
       { key: 'enableWorktreeTasks', label: 'Worktree Tasks', description: 'Enable automated worktree task creation and review workflow', category: 'Advanced' },
       { key: 'enableTd', label: 'td Task Management', description: 'Show td issue tracking integration (github.com/marcus/td). When disabled, hides all td UI including the docs panel section and sidebar toggle.', category: 'Advanced' },
-      { key: 'tdBinary', label: 'td Binary Path', description: 'Optional. td is an alternative task management system (github.com/marcus/td) — Myrlin works fine without it. If installed, set the absolute path to the binary here, or leave blank to use the TD_BINARY environment variable or "td" from PATH. Example: /home/user/go/bin/td', category: 'Advanced', type: 'server-text', placeholder: 'e.g. /home/user/go/bin/td', apiEndpoint: '/api/td/binary', apiField: 'binary' },
+      { key: 'tdBinary', label: 'td Binary Path', description: 'Optional. td is an alternative task management system (github.com/marcus/td) — Genly works fine without it. If installed, set the absolute path to the binary here, or leave blank to use the TD_BINARY environment variable or "td" from PATH. Example: /home/user/go/bin/td', category: 'Advanced', type: 'server-text', placeholder: 'e.g. /home/user/go/bin/td', apiEndpoint: '/api/td/binary', apiField: 'binary' },
       { key: 'maxConcurrentTasks', label: 'Max Concurrent Tasks', description: 'Maximum number of worktree tasks that can run simultaneously (1-8)', category: 'Advanced', type: 'number', min: 1, max: 8 },
       { key: 'defaultModelPlanning', label: 'Default Model (Planning)', description: 'Auto-assign when tasks enter Planning. Haiku is fast/cheap for exploration. Only applies to tasks without a model set.', category: 'Advanced', type: 'select', options: [{ value: '', label: 'None' }, { value: 'haiku', label: 'Haiku (fast, cheap)' }, { value: 'sonnet', label: 'Sonnet (balanced)' }, { value: 'opus', label: 'Opus (thorough)' }, { value: 'sonnet[1m]', label: 'Sonnet 1M' }, { value: 'opusplan', label: 'OpusPlan' }] },
       { key: 'defaultModelRunning', label: 'Default Model (Running)', description: 'Auto-assign when tasks enter Running. Sonnet balances speed and quality for implementation. Only applies to tasks without a model set.', category: 'Advanced', type: 'select', options: [{ value: '', label: 'None' }, { value: 'haiku', label: 'Haiku (fast, cheap)' }, { value: 'sonnet', label: 'Sonnet (balanced)' }, { value: 'opus', label: 'Opus (thorough)' }, { value: 'sonnet[1m]', label: 'Sonnet 1M' }, { value: 'opusplan', label: 'OpusPlan' }] },
       { key: 'anthropicApiKey', label: 'Anthropic API Key', description: 'Required for AI-powered session finder. Uses Claude Haiku for fast, low-cost semantic search across your projects and sessions. Get a key at console.anthropic.com.', category: 'AI', type: 'server-text', placeholder: 'sk-ant-...', apiEndpoint: '/api/keys/anthropic', apiField: 'key' },
-      { key: 'cfNamedTunnel', label: 'Cloudflare Named Tunnel', description: 'Expose Myrlin on the internet via your own domain. Go to one.dash.cloudflare.com → Networks → Tunnels → Create a tunnel, then copy the token from the install command (the long eyJ… string).', category: 'Remote Access', type: 'tunnel' },
+      { key: 'cfNamedTunnel', label: 'Cloudflare Named Tunnel', description: 'Expose Genly on the internet via your own domain. Go to one.dash.cloudflare.com → Networks → Tunnels → Create a tunnel, then copy the token from the install command (the long eyJ… string).', category: 'Remote Access', type: 'tunnel' },
     ];
   }
 
@@ -7265,14 +7308,15 @@ class CWMApp {
       this._resourcesInterval = null;
     }
 
-    // Toggle terminal grid vs session panels vs docs vs resources vs costs vs tasks
+    // Toggle terminal grid vs session panels vs docs vs resources vs costs vs tasks vs brain
     const isTerminal = mode === 'terminal';
     const isDocs = mode === 'docs';
     const isResources = mode === 'resources';
     const isCosts = mode === 'costs';
     const isTasks = mode === 'tasks';
-    this.els.sessionListPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks;
-    this.els.detailPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks || !this.state.selectedSession;
+    const isBrain = mode === 'brain';
+    this.els.sessionListPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks || isBrain;
+    this.els.detailPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks || isBrain || !this.state.selectedSession;
     if (this.els.terminalGrid) {
       this.els.terminalGrid.hidden = !isTerminal;
     }
@@ -7300,6 +7344,13 @@ class CWMApp {
     }
     if (this.els.tasksPanel) {
       this.els.tasksPanel.hidden = !isTasks;
+    }
+    if (this.els.brainPanel) {
+      this.els.brainPanel.hidden = !isBrain;
+    }
+
+    if (isBrain) {
+      this.loadBrainGraph();
     }
 
     if (isTasks) {
@@ -9423,6 +9474,7 @@ class CWMApp {
 
   toggleProjectsPanel() {
     this.state.projectsCollapsed = !this.state.projectsCollapsed;
+    localStorage.setItem('cwm_projectsCollapsed', String(this.state.projectsCollapsed));
     const list = this.els.projectsList;
     if (list) {
       list.hidden = this.state.projectsCollapsed;
@@ -14155,6 +14207,399 @@ class CWMApp {
           tooltip.classList.remove('visible');
         });
       });
+    }
+  }
+
+
+  /* ═══════════════════════════════════════════════════════════
+     BRAIN — claude-mem knowledge graph
+     ═══════════════════════════════════════════════════════════ */
+
+  /**
+   * Fetch stats + graph once per tab visit (cached server-side for 60s).
+   * Pass { force: true } to bypass the server cache.
+   */
+  async loadBrainGraph({ force = false } = {}) {
+    if (this._brainLoading) return;
+    this._brainLoading = true;
+    try {
+      if (this.els.brainLoading) this.els.brainLoading.classList.remove('hidden');
+
+      // 1. stats header
+      try {
+        const statsResp = await this.api('GET', '/api/brain/stats');
+        this._renderBrainStats(statsResp);
+      } catch (e) {
+        this._renderBrainStats({ stats: { available: false, reason: e.message || 'fetch failed' } });
+      }
+
+      // 2. graph data — default is 300 files, much more than before
+      const qs = force ? '?force=1&topFiles=300' : '?topFiles=300';
+      const graph = await this.api('GET', '/api/brain/graph' + qs);
+      this._brainGraph = graph;
+      this._renderBrainGraph(graph);
+    } catch (e) {
+      this._brainError(e && e.message ? e.message : 'Failed to load brain graph');
+    } finally {
+      this._brainLoading = false;
+    }
+  }
+
+  _renderBrainStats(resp) {
+    const s = resp && resp.stats;
+    const set = (el, v) => { if (el) el.textContent = (v == null ? '—' : Number(v).toLocaleString()); };
+    if (!s || !s.available) {
+      set(this.els.brainStatObs, null);
+      set(this.els.brainStatSumm, null);
+      set(this.els.brainStatSdk, null);
+      set(this.els.brainStatPrompts, null);
+      return;
+    }
+    set(this.els.brainStatObs, s.observations);
+    set(this.els.brainStatSumm, s.sessionSummaries);
+    set(this.els.brainStatSdk, s.sdkSessions);
+    set(this.els.brainStatPrompts, s.userPrompts);
+  }
+
+  _brainError(msg) {
+    const wrap = this.els.brainCanvasWrap;
+    if (!wrap) return;
+    if (this._brainGraphInstance) {
+      try { this._brainGraphInstance._destructor && this._brainGraphInstance._destructor(); } catch (_) {}
+      this._brainGraphInstance = null;
+    }
+    wrap.innerHTML = `<div class="brain-empty">${this._escape(msg)}</div>`;
+  }
+
+  _escape(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[c]);
+  }
+
+  _brainTypeColor(type) {
+    const root = getComputedStyle(document.documentElement);
+    const token = { project: '--mauve', session: '--blue', file: '--green' }[type] || '--overlay1';
+    return root.getPropertyValue(token).trim() || '#cdd6f4';
+  }
+
+  _renderBrainGraph(graph) {
+    const wrap = this.els.brainCanvasWrap;
+    if (!wrap) return;
+
+    if (!graph || !graph.meta || graph.meta.available === false) {
+      const reason = graph && graph.meta && graph.meta.reason || 'claude-mem database unavailable';
+      wrap.innerHTML = `<div class="brain-empty">${this._escape(reason)}</div>`;
+      return;
+    }
+
+    if (typeof ForceGraph === 'undefined') {
+      wrap.innerHTML = `<div class="brain-empty">force-graph library failed to load</div>`;
+      return;
+    }
+
+    wrap.innerHTML = '';
+    const host = document.createElement('div');
+    host.style.width = '100%';
+    host.style.height = '100%';
+    wrap.appendChild(host);
+
+    const nodes = graph.nodes.map(n => Object.assign({}, n));
+    const links = graph.edges.map(e => ({ source: e.source, target: e.target, type: e.type, weight: e.weight }));
+
+    // Build an adjacency index so focus-on-click is O(1).
+    const adj = new Map();
+    const addAdj = (a, b) => {
+      if (!adj.has(a)) adj.set(a, new Set());
+      adj.get(a).add(b);
+    };
+    for (const l of links) { addAdj(l.source, l.target); addAdj(l.target, l.source); }
+    this._brainAdj = adj;
+    this._brainFocusedIds = null;
+    this._brainHoveredId = null;
+
+    // Resolve theme tokens once per render so hover redraw is cheap.
+    const root = getComputedStyle(document.documentElement);
+    const px = (tok) => root.getPropertyValue(tok).trim();
+    const hexToRgb = (hex) => {
+      const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || '');
+      return m ? [parseInt(m[1],16), parseInt(m[2],16), parseInt(m[3],16)] : [200,200,200];
+    };
+    const themeColors = {
+      project: px('--mauve') || '#cba6f7',
+      session: px('--blue') || '#89b4fa',
+      file: px('--green') || '#a6e3a1',
+      accent: px('--accent') || '#cba6f7',
+      text: px('--text') || '#cdd6f4',
+      textDim: px('--text-secondary') || '#bac2de',
+      textMuted: px('--text-muted') || '#7f849c',
+      bgTert: px('--bg-tertiary') || '#11111b',
+    };
+    const rgba = (name, a) => {
+      const [r,g,b] = hexToRgb(themeColors[name] || '#888');
+      return `rgba(${r},${g},${b},${a})`;
+    };
+    this._brainTheme = themeColors;
+
+    const isFocused = (id) => !this._brainFocusedIds || this._brainFocusedIds.has(id);
+
+    const rect = wrap.getBoundingClientRect();
+    const fg = ForceGraph()(host)
+      .width(rect.width || 800)
+      .height(rect.height || 600)
+      .backgroundColor('rgba(0,0,0,0)')
+      .nodeId('id')
+      .nodeLabel(n => `${n.type.toUpperCase()} · ${n.label} · w ${n.weight ?? 1}`)
+      .nodeVal(n => 2 + Math.sqrt(n.weight || 1) * 0.9)
+      .nodeColor(n => {
+        const dim = this._brainFocusedIds && !isFocused(n.id);
+        const colorName = n.type in themeColors ? n.type : 'textMuted';
+        return rgba(colorName, dim ? 0.12 : 0.95);
+      })
+      .nodeRelSize(4)
+      .linkColor(l => {
+        const s = typeof l.source === 'object' ? l.source.id : l.source;
+        const t = typeof l.target === 'object' ? l.target.id : l.target;
+        const visible = isFocused(s) && isFocused(t);
+        if (this._brainFocusedIds) {
+          return visible
+            ? (l.type === 'file-file' ? rgba('accent', 0.8) : rgba('textMuted', 0.8))
+            : 'rgba(255,255,255,0.03)';
+        }
+        return l.type === 'file-file' ? rgba('accent', 0.35) : rgba('textMuted', 0.14);
+      })
+      .linkWidth(l => {
+        if (l.type === 'file-file') return Math.min(0.5 + (l.weight || 1) * 0.25, 2.5);
+        return Math.min(0.4 + (l.weight || 1) / 20, 1.8);
+      })
+      .linkCurvature(l => (l.type === 'file-file' ? 0.15 : 0))
+      .onNodeClick(node => {
+        this._focusBrainNode(node);
+        this._inspectBrainNode(node);
+      })
+      .onBackgroundClick(() => {
+        this._focusBrainNode(null);
+        const ins = this.els.brainInspector;
+        if (ins) ins.innerHTML = '<div class="brain-inspector-placeholder">Click a node to inspect.</div>';
+      })
+      .onNodeHover(node => {
+        this._brainHoveredId = node ? node.id : null;
+        host.style.cursor = node ? 'pointer' : 'default';
+      })
+      .cooldownTicks(120)
+      .d3AlphaDecay(0.022)
+      .d3VelocityDecay(0.38);
+
+    // Soft halo glow on top of default node circles (additive).
+    // Nodes may not be positioned yet on the first tick — guard everything.
+    fg.nodeCanvasObjectMode(() => 'after');
+    fg.nodeCanvasObject((node, ctx) => {
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
+      const focused = isFocused(node.id);
+      const dim = this._brainFocusedIds && !focused;
+      if (dim) return;
+
+      const colorName = node.type in themeColors ? node.type : 'textMuted';
+      const hovered = this._brainHoveredId === node.id;
+      const coreR = 2 + Math.sqrt(node.weight || 1) * 0.9;
+      const haloR = coreR * (hovered ? 4.2 : 2.8);
+      if (!Number.isFinite(haloR) || haloR <= 0) return;
+
+      const prevAlpha = ctx.globalAlpha;
+      try {
+        const grad = ctx.createRadialGradient(node.x, node.y, Math.max(coreR * 0.8, 0.1), node.x, node.y, haloR);
+        grad.addColorStop(0, rgba(colorName, hovered ? 0.7 : 0.45));
+        grad.addColorStop(1, rgba(colorName, 0));
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      } catch (_) { /* defensive: some browsers balk on degenerate gradients */ }
+      ctx.globalAlpha = prevAlpha;
+
+      // Label for projects and prominent/focused/hovered nodes
+      if (node.type === 'project' || hovered || focused || (node.weight || 0) >= 40) {
+        ctx.font = '11px JetBrains Mono, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = themeColors.textDim;
+        ctx.globalAlpha = 0.95;
+        ctx.fillText((node.label || '').slice(0, 32), node.x, node.y + coreR + 3);
+        ctx.globalAlpha = prevAlpha;
+      }
+    });
+
+    fg.graphData({ nodes, links });
+
+    // ─── Resize handling (wrap can be 0×0 at init) ───
+    if (this._brainResizeObs) this._brainResizeObs.disconnect();
+    const applySize = () => {
+      const r = wrap.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) fg.width(r.width).height(r.height);
+    };
+    this._brainResizeObs = new ResizeObserver(applySize);
+    this._brainResizeObs.observe(wrap);
+    requestAnimationFrame(applySize);
+    setTimeout(applySize, 150);
+
+    this._brainGraphInstance = fg;
+    this._brainGraphNodes = nodes;
+    this._brainGraphLinks = links;
+    this._brainGraphHost = host;
+
+    // Physics tuning — softer, more spacious, brain-like
+    try {
+      fg.d3Force('charge').strength(-140).distanceMax(420);
+      fg.d3Force('link').distance(l => l.type === 'file-file' ? 35 : 60).strength(l => l.type === 'file-file' ? 0.5 : 0.8);
+    } catch (_) {}
+
+    // Filter counts + meta
+    const counts = { project: 0, session: 0, file: 0 };
+    for (const n of nodes) counts[n.type] = (counts[n.type] || 0) + 1;
+    if (this.els.brainCountProject) this.els.brainCountProject.textContent = counts.project;
+    if (this.els.brainCountSession) this.els.brainCountSession.textContent = counts.session;
+    if (this.els.brainCountFile) this.els.brainCountFile.textContent = counts.file;
+    if (this.els.brainMeta) {
+      this.els.brainMeta.textContent = `${nodes.length} nodes · ${links.length} edges · click a node to focus`;
+    }
+  }
+
+  /**
+   * Focus on a node: compute its 1-hop neighborhood and store the set so
+   * draw functions can dim everything else. Pass null to clear.
+   */
+  _focusBrainNode(node) {
+    if (!node) {
+      this._brainFocusedIds = null;
+    } else {
+      const ids = new Set([node.id]);
+      const neighbors = this._brainAdj && this._brainAdj.get(node.id);
+      if (neighbors) for (const n of neighbors) ids.add(n);
+      this._brainFocusedIds = ids;
+    }
+    // Nudge force-graph to redraw via tiny alpha kick — canvas redraws every tick anyway
+    if (this._brainGraphInstance) {
+      try { this._brainGraphInstance.d3ReheatSimulation && this._brainGraphInstance.d3ReheatSimulation(); } catch (_) {}
+    }
+  }
+
+  /** Toggle node/edge visibility based on the filter checkboxes. */
+  applyBrainFilters() {
+    if (!this._brainGraphInstance) return;
+    const active = {};
+    document.querySelectorAll('.brain-filter input[type="checkbox"]').forEach(cb => {
+      active[cb.dataset.filter] = cb.checked;
+    });
+    const keptIds = new Set(this._brainGraphNodes.filter(n => active[n.type]).map(n => n.id));
+    const nodes = this._brainGraphNodes.filter(n => keptIds.has(n.id));
+    const links = this._brainGraphLinks.filter(l => {
+      const s = typeof l.source === 'object' ? l.source.id : l.source;
+      const t = typeof l.target === 'object' ? l.target.id : l.target;
+      return keptIds.has(s) && keptIds.has(t);
+    });
+    this._brainGraphInstance.graphData({ nodes, links });
+  }
+
+  _inspectBrainNode(node) {
+    const ins = this.els.brainInspector;
+    if (!ins || !node) return;
+    const meta = node.meta || {};
+    const metaRows = Object.entries(meta)
+      .filter(([k, v]) => v != null && v !== '')
+      .map(([k, v]) => `
+        <div class="brain-inspector-meta-key">${this._escape(k)}</div>
+        <div class="brain-inspector-meta-value">${this._escape(String(v))}</div>
+      `).join('');
+
+    // Build the "related" list from the adjacency index
+    let relatedBlock = '';
+    if (this._brainAdj && this._brainGraphNodes) {
+      const neighbors = this._brainAdj.get(node.id);
+      if (neighbors && neighbors.size) {
+        const byId = new Map(this._brainGraphNodes.map(n => [n.id, n]));
+        const groups = { project: [], session: [], file: [] };
+        for (const nid of neighbors) {
+          const n = byId.get(nid);
+          if (n && groups[n.type]) groups[n.type].push(n);
+        }
+        const sections = [];
+        for (const [type, list] of Object.entries(groups)) {
+          if (!list.length) continue;
+          list.sort((a, b) => (b.weight || 0) - (a.weight || 0));
+          const chips = list.slice(0, 40).map(n => `
+            <span class="brain-related-chip brain-related-${this._escape(type)}"
+                  data-node-id="${this._escape(n.id)}"
+                  title="${this._escape(n.label || '')}">${this._escape((n.label || '').slice(0, 44))}</span>
+          `).join('');
+          sections.push(`
+            <div class="brain-related-section">
+              <div class="brain-related-head">${type.toUpperCase()} · ${list.length}</div>
+              <div class="brain-related-chips">${chips}${list.length > 40 ? `<span class="brain-related-more">+${list.length - 40} more</span>` : ''}</div>
+            </div>
+          `);
+        }
+        relatedBlock = `<div class="brain-related">${sections.join('')}</div>`;
+      }
+    }
+
+    ins.innerHTML = `
+      <div class="brain-inspector-node-type">${this._escape(node.type)} · weight ${node.weight ?? 1}</div>
+      <div class="brain-inspector-node-label">${this._escape(node.label || node.id)}</div>
+      <div class="brain-inspector-meta">${metaRows}</div>
+      ${relatedBlock}
+    `;
+
+    // Wire chip clicks — jump focus to the related node
+    ins.querySelectorAll('.brain-related-chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        const id = chip.dataset.nodeId;
+        const target = (this._brainGraphNodes || []).find(n => n.id === id);
+        if (target) {
+          this._focusBrainNode(target);
+          this._inspectBrainNode(target);
+          try { this._brainGraphInstance.centerAt(target.x, target.y, 600); this._brainGraphInstance.zoom(2.2, 600); } catch (_) {}
+        }
+      });
+    });
+
+    // Gently zoom to the node
+    try { this._brainGraphInstance.centerAt(node.x, node.y, 600); this._brainGraphInstance.zoom(2.0, 600); } catch (_) {}
+  }
+
+  /**
+   * Ask the brain a natural-language question. POSTs to /api/brain/query,
+   * renders the answer, and highlights cited candidate observations.
+   */
+  async askBrain(question) {
+    const q = (question || '').trim();
+    if (!q) return;
+    const out = this.els.brainChatOutput;
+    const submit = this.els.brainChatSubmit;
+    if (!out) return;
+    out.hidden = false;
+    out.classList.remove('has-error');
+    out.innerHTML = '<div class="brain-chat-thinking">Thinking…</div>';
+    if (submit) submit.disabled = true;
+    try {
+      const resp = await this.api('POST', '/api/brain/query', { question: q });
+      if (resp.error && !resp.answer) {
+        out.classList.add('has-error');
+        out.textContent = resp.error;
+        return;
+      }
+      const cited = (resp.candidates || []).map(c => {
+        const label = `[${c.kind}#${c.id}] ${c.title || ''}`.slice(0, 80);
+        return `<span class="brain-cited-chip" title="${this._escape(c.title || '')}">${this._escape(label)}</span>`;
+      }).join('');
+      const metaLine = resp.tookMs ? `answer · ${resp.candidates.length} cited · ${resp.tookMs}ms` : 'answer';
+      out.innerHTML = `
+        <div class="brain-chat-answer">${this._escape(resp.answer || '(no answer)')}</div>
+        ${cited ? `<div class="brain-chat-cited">${cited}</div>` : ''}
+        <div class="brain-chat-meta">${this._escape(metaLine)}</div>
+      `;
+    } catch (e) {
+      out.classList.add('has-error');
+      out.textContent = 'Query failed: ' + (e && e.message || 'unknown error');
+    } finally {
+      if (submit) submit.disabled = false;
     }
   }
 

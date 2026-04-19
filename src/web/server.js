@@ -18,6 +18,9 @@ const { setupAuth, requireAuth, isValidToken, addToken, generateToken, isRateLim
 const { setupPairing, detectAllUrls } = require('./pairing');
 const { setupPushRoutes, setupPushListeners } = require('./push');
 const { setupDeviceRoutes } = require('./device-manager');
+const brainDb = require('./brain/brain-db');
+const brainGraph = require('./brain/graph-builder');
+const brainQuery = require('./brain/query');
 const { getStore } = require('../state/store');
 const { launchSession, stopSession, restartSession } = require('../core/session-manager');
 const { backupFrontend, restoreFrontend, getBackupStatus } = require('./backup');
@@ -974,6 +977,55 @@ app.put('/api/td/binary', requireAuth, async (req, res) => {
 
 // ──────────────────────────────────────────────────────────
 //  WORKSPACE GROUPS
+// ──────────────────────────────────────────────────────────
+
+/**
+ * GET /api/brain/stats
+ * Returns claude-mem DB availability + high-level counts.
+ * Used by the Brain tab header strip.
+ */
+app.get('/api/brain/stats', requireAuth, (req, res) => {
+  return res.json({
+    status: brainDb.status(),
+    stats: brainDb.getStats(),
+    projects: brainDb.getProjectsBreakdown(50),
+  });
+});
+
+/**
+ * GET /api/brain/graph
+ * Query: scope=default (only scope supported at this commit)
+ *        topFiles=50
+ *        force=1 to bypass the 60s cache
+ * Returns { nodes, edges, meta } ready for force-graph.
+ */
+app.get('/api/brain/graph', requireAuth, (req, res) => {
+  const scope = (req.query.scope || 'default').toString();
+  const topFiles = Math.min(Math.max(parseInt(req.query.topFiles, 10) || 300, 1), 3000);
+  const force = req.query.force === '1';
+  const graph = brainGraph.buildGraph({ scope, topFiles, force });
+  return res.json(graph);
+});
+
+/**
+ * POST /api/brain/query
+ * Body: { question: string }
+ * Returns { answer, citedNodeIds, candidates, tookMs, error? }.
+ */
+app.post('/api/brain/query', requireAuth, async (req, res) => {
+  const question = (req.body && req.body.question || '').toString().trim();
+  if (!question) return res.status(400).json({ error: 'question is required' });
+  if (question.length > 2000) return res.status(400).json({ error: 'question too long (max 2000 chars)' });
+  try {
+    const result = await brainQuery.answerQuestion(question);
+    return res.json(result);
+  } catch (e) {
+    return res.status(500).json({ error: e.message || 'query failed' });
+  }
+});
+
+// ──────────────────────────────────────────────────────────
+//  GROUPS
 // ──────────────────────────────────────────────────────────
 
 /**

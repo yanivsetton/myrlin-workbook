@@ -9761,3 +9761,876 @@ html {
 .files-cm-container .cm-scroller {
   overflow: auto;
 }
+
+/* ═══════════════════════════════════════════════════════════════
+   TERMIUS AESTHETIC LAYER — v2 (committed)
+   Full mono cadence in chrome, sharp 2px corners, accent-tinted
+   selection, uppercase small-caps headers, dense sidebar rhythm,
+   flat surfaces with hairline-only depth. Works across all themes.
+   ═══════════════════════════════════════════════════════════════ */
+
+:root {
+  --radius-sm: 2px !important;
+  --radius-md: 3px !important;
+  --radius-lg: 6px !important;
+  --radius-xl: 10px !important;
+
+  --shadow-sm: 0 0 0 1px rgba(0, 0, 0, 0.22) !important;
+  --shadow-md: 0 1px 0 rgba(0, 0, 0, 0.25), 0 0 0 1px rgba(0, 0, 0, 0.15) !important;
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(0, 0, 0, 0.2) !important;
+  --shadow-xl: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.28) !important;
+
+  --transition-fast: 90ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+  --transition-normal: 130ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+  --transition-slow: 210ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+
+  --sidebar-width: 240px !important;
+  --header-height: 48px !important;
+}
+
+/* ─── Monospace takes over chrome surfaces ──────────────────── */
+
+.sidebar, .sidebar *,
+.app-header, .app-header *,
+.panel-header, .panel-header *,
+.docs-header, .docs-header *,
+.costs-header, .costs-header *,
+.conflict-center-header,
+.detail-header,
+.diff-viewer-header,
+.files-editor-header,
+.view-tabs, .view-tabs *,
+.docs-tabs, .docs-tabs *,
+.terminal-tab-strip, .terminal-tab-strip *,
+.terminal-group-tab, .terminal-group-tab *,
+.context-menu, .context-menu *,
+.board-column-header, .board-column-header *,
+.header-stats, .header-stats *,
+.workspace-card, .workspace-card *,
+.session-item, .session-item *,
+.status-badge, .session-badge, .conflict-badge {
+  font-family: var(--font-mono) !important;
+  font-feature-settings: "zero", "ss01", "calt" !important;
+  letter-spacing: 0 !important;
+}
+
+/* ─── Sections headers: uppercase small-caps ────────────────── */
+
+.panel-header h1,
+.panel-header h2,
+.panel-header h3,
+.docs-section-header,
+.board-column-title,
+.workspace-group-label,
+.sidebar-section-title,
+[class*="section-title"],
+[class*="section-header"] > span:first-child {
+  text-transform: uppercase !important;
+  font-size: 10.5px !important;
+  letter-spacing: 0.12em !important;
+  font-weight: 600 !important;
+  opacity: 0.72;
+}
+
+/* ─── App body / layout chrome ──────────────────────────────── */
+
+body {
+  letter-spacing: -0.003em;
+  font-feature-settings: "ss01", "cv11", "calt";
+}
+
+.app-header {
+  border-bottom: 1px solid var(--border-subtle) !important;
+  background: var(--bg-secondary) !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+}
+
+.sidebar {
+  border-right: 1px solid var(--border-subtle) !important;
+  background: var(--bg-secondary) !important;
+  font-size: 12px !important;
+}
+
+.panel-header,
+.docs-section-header,
+.docs-header,
+.costs-header,
+.conflict-center-header,
+.diff-viewer-header,
+.detail-header,
+.files-editor-header {
+  border-bottom: 1px solid var(--border-subtle) !important;
+}
+
+/* ─── Buttons: sharp, flat, mono ────────────────────────────── */
+
+.btn {
+  border-radius: 2px !important;
+  letter-spacing: -0.005em;
+  transition: background-color var(--transition-fast),
+              border-color var(--transition-fast),
+              color var(--transition-fast),
+              transform var(--transition-fast);
+}
+
+.btn-sm {
+  font-family: var(--font-mono) !important;
+  font-size: 11.5px !important;
+  letter-spacing: 0.02em !important;
+}
+
+.btn:active {
+  transform: translateY(0.5px);
+}
+
+.btn-primary {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.06),
+    0 1px 0 rgba(0, 0, 0, 0.2);
+}
+
+.btn-icon {
+  border-radius: 2px !important;
+}
+
+/* ─── Inputs: mono terminal precision ───────────────────────── */
+
+.input,
+input[type="text"],
+input[type="password"],
+input[type="number"],
+input[type="search"],
+input[type="email"],
+textarea,
+select {
+  font-family: var(--font-mono) !important;
+  font-size: 13px !important;
+  border-radius: 2px !important;
+  border-color: var(--border-subtle) !important;
+  transition: border-color var(--transition-fast),
+              box-shadow var(--transition-fast);
+}
+
+.input:focus,
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent) !important;
+}
+
+/* ─── Status dots w/ halo + pulse ───────────────────────────── */
+
+.status-dot {
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 50% !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 18%, transparent),
+              0 0 6px color-mix(in srgb, currentColor 40%, transparent) !important;
+}
+
+.status-dot-running {
+  animation: termius-pulse 2s ease-in-out infinite;
+}
+
+@keyframes termius-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 18%, transparent),
+                0 0 6px color-mix(in srgb, currentColor 40%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 32%, transparent),
+                0 0 10px color-mix(in srgb, currentColor 60%, transparent);
+  }
+}
+
+/* ─── Badges: compact pills, crisp mono ─────────────────────── */
+
+.status-badge,
+.session-badge,
+.conflict-badge {
+  border-radius: 2px !important;
+  padding: 2px 6px !important;
+  font-size: 10.5px !important;
+  letter-spacing: 0.04em !important;
+  text-transform: uppercase !important;
+  line-height: 1.4 !important;
+  border: 1px solid var(--border-subtle) !important;
+  background: var(--bg-tertiary) !important;
+  font-weight: 500 !important;
+}
+
+/* ─── Tabs: terminal chrome ─────────────────────────────────── */
+
+.docs-tabs,
+.view-tabs,
+.terminal-tab-strip {
+  border-bottom: 1px solid var(--border-subtle) !important;
+  gap: 0 !important;
+}
+
+.docs-tab {
+  border-radius: 2px 2px 0 0 !important;
+  border-bottom: 2px solid transparent !important;
+  text-transform: uppercase !important;
+  font-size: 11px !important;
+  letter-spacing: 0.08em !important;
+  padding: 8px 12px !important;
+  font-weight: 600 !important;
+  transition: border-color var(--transition-fast),
+              color var(--transition-fast),
+              background var(--transition-fast);
+}
+
+.docs-tab[aria-selected="true"],
+.docs-tab.active {
+  border-bottom-color: var(--accent) !important;
+  background: var(--bg-primary) !important;
+}
+
+.terminal-group-tab {
+  border-radius: 2px 2px 0 0 !important;
+  border: 1px solid transparent !important;
+  border-bottom: 0 !important;
+  font-size: 11.5px !important;
+  transition: background var(--transition-fast),
+              border-color var(--transition-fast),
+              color var(--transition-fast);
+}
+
+.terminal-group-tab.active,
+.terminal-group-tab[aria-selected="true"] {
+  background: var(--bg-primary) !important;
+  border-color: var(--border-subtle) !important;
+}
+
+/* ─── Cards + list rows: flat + accent-tinted on select ─────── */
+
+.session-item,
+.workspace-card,
+.cost-card,
+.spinoff-task-card {
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 2px !important;
+  box-shadow: none !important;
+  transition: border-color var(--transition-fast),
+              background var(--transition-fast);
+}
+
+.session-item:hover,
+.workspace-card:hover,
+.spinoff-task-card:hover {
+  border-color: var(--border-default) !important;
+  background: color-mix(in srgb, var(--text-primary) 3%, transparent) !important;
+}
+
+.workspace-card.active,
+.workspace-card[aria-selected="true"],
+.session-item.active,
+.session-item[aria-selected="true"] {
+  position: relative;
+  background: color-mix(in srgb, var(--accent) 10%, transparent) !important;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border-default)) !important;
+}
+
+.workspace-card.active::before,
+.workspace-card[aria-selected="true"]::before,
+.session-item.active::before,
+.session-item[aria-selected="true"]::before {
+  content: "" !important;
+  position: absolute !important;
+  left: 0 !important;
+  top: 0 !important;
+  bottom: 0 !important;
+  width: 2px !important;
+  background: var(--accent) !important;
+  pointer-events: none !important;
+  box-shadow: 0 0 8px var(--accent);
+}
+
+/* ─── Modals: sharp edge, subtle highlight ──────────────────── */
+
+.modal,
+[role="dialog"],
+.find-convo-modal,
+.notes-editor-modal {
+  border-radius: 6px !important;
+  border: 1px solid var(--border-default) !important;
+  box-shadow:
+    0 32px 80px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05) !important;
+}
+
+/* ─── Scrollbar: reserved, narrower ─────────────────────────── */
+
+::-webkit-scrollbar {
+  width: 5px !important;
+  height: 5px !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-primary) 14%, transparent) !important;
+  border-radius: 2px !important;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-primary) 28%, transparent) !important;
+}
+
+/* ─── Selection + focus ─────────────────────────────────────── */
+
+::selection {
+  background: color-mix(in srgb, var(--text-primary) 20%, transparent) !important;
+  color: var(--text-primary) !important;
+}
+
+:focus-visible {
+  outline: 1px solid var(--accent) !important;
+  outline-offset: 2px !important;
+  border-radius: 2px !important;
+}
+
+/* ─── Terminal pane: inner depth + scanline tint ────────────── */
+
+.terminal-pane {
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 2px !important;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.22) !important;
+  position: relative;
+}
+
+.terminal-pane::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent 0,
+    transparent 2px,
+    rgba(255, 255, 255, 0.015) 2px,
+    rgba(255, 255, 255, 0.015) 3px
+  );
+  border-radius: inherit;
+  z-index: 10;
+  opacity: 0.55;
+}
+
+/* ─── Board columns: section-card chrome ────────────────────── */
+
+.board-column {
+  background: var(--bg-secondary) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 3px !important;
+}
+
+.board-column-header {
+  border-bottom: 1px solid var(--border-subtle) !important;
+  padding: 10px 12px !important;
+}
+
+.board-column-title {
+  font-family: var(--font-mono) !important;
+  text-transform: uppercase !important;
+  font-size: 11px !important;
+  letter-spacing: 0.1em !important;
+  font-weight: 600 !important;
+}
+
+.board-column-count {
+  font-family: var(--font-mono) !important;
+  font-variant-numeric: tabular-nums !important;
+  opacity: 0.6;
+}
+
+/* ─── Login screen: full terminal prompt ────────────────────── */
+
+.login-title {
+  font-family: var(--font-mono) !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.01em !important;
+  font-size: 20px !important;
+}
+
+.login-title::before {
+  content: "~$ " !important;
+  color: var(--accent) !important;
+  opacity: 0.85;
+}
+
+.login-title::after {
+  content: "_";
+  color: var(--accent);
+  margin-left: 4px;
+  animation: termius-caret 1.2s steps(2, end) infinite;
+}
+
+@keyframes termius-caret {
+  0%, 50% { opacity: 1; }
+  51%, 100% { opacity: 0; }
+}
+
+.login-subtitle {
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+  opacity: 0.72;
+  letter-spacing: 0.04em !important;
+}
+
+/* ─── Context menus ─────────────────────────────────────────── */
+
+.context-menu {
+  border-radius: 3px !important;
+  border: 1px solid var(--border-default) !important;
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05) !important;
+  padding: 3px !important;
+}
+
+/* ─── Header brand: thinner chrome ──────────────────────────── */
+
+.header-brand {
+  font-family: var(--font-mono) !important;
+  font-size: 13px !important;
+  letter-spacing: 0.01em !important;
+  font-weight: 600 !important;
+}
+
+.header-stats {
+  font-size: 11px !important;
+  letter-spacing: 0.04em !important;
+  text-transform: uppercase !important;
+  opacity: 0.8;
+}
+
+/* ─── Divider utility ───────────────────────────────────────── */
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 12px 0;
+}
+
+/* ─── Tabular numerals everywhere it matters ────────────────── */
+
+.btn, .input, input, textarea,
+.status-badge, .session-badge,
+[class*="count"], [class*="-stat"],
+.cost, .token-count,
+time, .timestamp, .duration {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   END TERMIUS AESTHETIC LAYER
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ─── Brain panel (force-directed knowledge graph) ───────────── */
+
+.brain-panel {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  gap: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-primary);
+  overflow: hidden;
+}
+
+.brain-sidebar {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  padding: 12px 10px;
+  overflow-y: auto;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.brain-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.brain-title {
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.brain-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.brain-stat-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-variant-numeric: tabular-nums;
+}
+
+.brain-stat-label {
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.brain-stat-value {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.brain-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.brain-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  padding: 4px 2px;
+  border-radius: 2px;
+  transition: background var(--transition-fast);
+}
+
+.brain-filter:hover {
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+}
+
+.brain-filter input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.brain-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.brain-dot-project { background: var(--mauve); }
+.brain-dot-session { background: var(--blue); }
+.brain-dot-file    { background: var(--green); }
+
+.brain-filter-count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.brain-inspector {
+  flex: 1;
+  min-height: 100px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-y: auto;
+}
+
+.brain-inspector-placeholder {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.brain-inspector-node-type {
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.brain-inspector-node-label {
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+  word-break: break-all;
+  font-size: 12px;
+}
+
+.brain-inspector-meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  font-size: 11px;
+}
+
+.brain-inspector-meta-key {
+  color: var(--text-muted);
+  text-transform: uppercase;
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+}
+
+.brain-inspector-meta-value {
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.brain-meta {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  padding-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.brain-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at center,
+      color-mix(in srgb, var(--bg-primary) 92%, var(--accent)) 0%,
+      var(--bg-primary) 70%
+    );
+}
+
+.brain-canvas-wrap canvas {
+  display: block;
+}
+
+.brain-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+}
+
+.brain-loading.hidden { display: none; }
+
+.brain-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  text-align: center;
+  padding: 40px;
+}
+
+/* ─── Brain chat panel ──────────────────────────────────────── */
+
+.brain-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.brain-chat {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  flex: 0 0 auto;
+  max-height: 50%;
+}
+
+.brain-chat-form {
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.brain-chat-input {
+  flex: 1;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 7px 10px;
+  border-radius: 2px;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.brain-chat-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.brain-chat-output {
+  padding: 10px 14px 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  overflow-y: auto;
+  max-height: 280px;
+  font-family: var(--font-sans);
+  white-space: pre-wrap;
+}
+
+.brain-chat-output.has-error {
+  color: var(--red);
+}
+
+.brain-chat-answer {
+  white-space: pre-wrap;
+  margin-bottom: 10px;
+}
+
+.brain-chat-cited {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.brain-cited-chip {
+  padding: 2px 6px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 2px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.brain-cited-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.brain-chat-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  padding-top: 6px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.brain-chat-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.brain-chat-thinking::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: brain-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes brain-pulse {
+  0%, 100% { opacity: 0.3; }
+  50%      { opacity: 1; }
+}
+
+/* ─── Related-node chips in inspector ───────────────────────── */
+
+.brain-related {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.brain-related-head {
+  text-transform: uppercase;
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+  font-family: var(--font-mono);
+}
+
+.brain-related-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.brain-related-chip {
+  padding: 2px 5px;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  cursor: pointer;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.brain-related-chip:hover {
+  border-color: currentColor;
+  color: var(--text-primary);
+}
+
+.brain-related-project { border-left: 2px solid var(--mauve); }
+.brain-related-session { border-left: 2px solid var(--blue);  }
+.brain-related-file    { border-left: 2px solid var(--green); }
+
+.brain-related-more {
+  padding: 2px 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+/* Subtle canvas depth — soft inner vignette */
+.brain-canvas-wrap::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at center,
+      transparent 40%,
+      color-mix(in srgb, var(--bg-primary) 35%, transparent) 100%
+    );
+}

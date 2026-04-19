@@ -151,7 +151,7 @@ function loadPassword() {
 
   console.log('');
   console.log('══════════════════════════════════════════════════');
-  console.log('  CWM auto-generated password: ' + generated);
+  console.log('  Genly auto-generated password: ' + generated);
   console.log('  Saved to: ~/.myrlin/config.json');
   console.log('  Set CWM_PASSWORD env var to override.');
   console.log('══════════════════════════════════════════════════');
