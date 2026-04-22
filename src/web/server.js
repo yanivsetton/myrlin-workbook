@@ -1044,12 +1044,16 @@ app.get('/api/groups', requireAuth, (req, res) => {
  * Creates a new workspace group.
  */
 app.post('/api/groups', requireAuth, (req, res) => {
-  const { name, color } = req.body || {};
+  const { name, color, parentGroupId } = req.body || {};
   if (!name || typeof name !== 'string' || name.trim().length === 0) {
     return res.status(400).json({ error: 'Group name is required.' });
   }
   const store = getStore();
-  const group = store.createGroup({ name: name.trim(), color: color || 'blue' });
+  const group = store.createGroup({
+    name: name.trim(),
+    color: color || 'blue',
+    parentGroupId: parentGroupId || null,
+  });
   return res.status(201).json({ group });
 });
 

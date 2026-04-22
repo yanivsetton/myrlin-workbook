@@ -31,7 +31,7 @@ const DEFAULT_STATE = {
   sessions: {},
   activeWorkspace: null,
   recentSessions: [], // Last N session IDs, most recent last
-  workspaceGroups: {},    // { groupId: { id, name, color, workspaceIds: [], order: 0 } }
+  workspaceGroups: {},    // { groupId: { id, name, color, workspaceIds: [], order: 0, parentGroupId?: string|null } }
   workspaceOrder: [],     // mixed array of workspace IDs and group IDs for sidebar ordering
   templates: {},          // { templateId: { id, name, command, workingDir, ... } }
   features: {},           // { featureId: { id, workspaceId, name, description, status, priority, sessionIds, ... } }
@@ -645,17 +645,19 @@ class Store extends EventEmitter {
    * @param {{ name: string, color?: string }} params
    * @returns {object} The created group
    */
-  createGroup({ name, color = 'blue' }) {
+  createGroup({ name, color = 'blue', parentGroupId = null }) {
     const id = crypto.randomUUID();
+    const parent = parentGroupId && this._state.workspaceGroups[parentGroupId] ? parentGroupId : null;
     const group = {
       id,
       name,
       color,
       workspaceIds: [],
       order: Object.keys(this._state.workspaceGroups).length,
+      parentGroupId: parent,
     };
     this._state.workspaceGroups[id] = group;
-    this._state.workspaceOrder.push(id);
+    if (!parent) this._state.workspaceOrder.push(id);
     this.save();
     this.emit('group:created', group);
     return group;
@@ -675,6 +677,10 @@ class Store extends EventEmitter {
     if (updates.color !== undefined) group.color = updates.color;
     if (updates.workspaceIds !== undefined) group.workspaceIds = updates.workspaceIds;
     if (updates.order !== undefined) group.order = updates.order;
+    if (updates.parentGroupId !== undefined) {
+      this.moveGroupToGroup(id, updates.parentGroupId);
+      return this._state.workspaceGroups[id];
+    }
     this.save();
     this.emit('group:updated', group);
     return group;
@@ -688,12 +694,60 @@ class Store extends EventEmitter {
   deleteGroup(id) {
     const group = this._state.workspaceGroups[id];
     if (!group) return false;
+    const parentId = group.parentGroupId || null;
+    // Re-parent child groups to this group's parent (so they don't get orphaned)
+    for (const g of Object.values(this._state.workspaceGroups)) {
+      if (g.parentGroupId === id) {
+        g.parentGroupId = parentId;
+        if (!parentId && !this._state.workspaceOrder.includes(g.id)) {
+          this._state.workspaceOrder.push(g.id);
+        }
+      }
+    }
+    // Re-parent any workspaces in this group to top-level (existing behavior)
+    for (const wsId of group.workspaceIds || []) {
+      if (!this._state.workspaceOrder.includes(wsId)) {
+        this._state.workspaceOrder.push(wsId);
+      }
+    }
     // Remove group from workspaceOrder
     this._state.workspaceOrder = this._state.workspaceOrder.filter(oid => oid !== id);
-    // Workspaces that were in this group are now ungrouped (they stay in workspaceOrder individually)
     delete this._state.workspaceGroups[id];
     this.save();
     this.emit('group:deleted', { id });
+    return true;
+  }
+
+  /**
+   * Move a group under a parent group (or to top-level when parentId is null).
+   * Refuses cycles.
+   * @param {string} id
+   * @param {string|null} parentId
+   * @returns {boolean}
+   */
+  moveGroupToGroup(id, parentId) {
+    const group = this._state.workspaceGroups[id];
+    if (!group) return false;
+    if (parentId === id) return false;
+    if (parentId) {
+      const parent = this._state.workspaceGroups[parentId];
+      if (!parent) return false;
+      // Cycle check: walk up parent chain from the proposed parent
+      let cursor = parent;
+      const seen = new Set();
+      while (cursor) {
+        if (cursor.id === id) return false;
+        if (seen.has(cursor.id)) return false;
+        seen.add(cursor.id);
+        cursor = cursor.parentGroupId ? this._state.workspaceGroups[cursor.parentGroupId] : null;
+      }
+    }
+    group.parentGroupId = parentId || null;
+    // Top-level groups live in workspaceOrder; nested groups do not
+    this._state.workspaceOrder = this._state.workspaceOrder.filter(oid => oid !== id);
+    if (!parentId) this._state.workspaceOrder.push(id);
+    this.save();
+    this.emit('group:updated', group);
     return true;
   }
 

@@ -429,11 +429,12 @@ export default function WorkspacesScreen() {
    * Renders a collapsible group section with its workspaces.
    * @param group - The workspace group to render
    */
-  const renderGroup = (group: WorkspaceGroup) => {
+  const renderGroup = (group: WorkspaceGroup, depth: number = 0) => {
     const isCollapsed = collapsedGroups[group.id] ?? false;
     const groupWorkspaces = group.workspaceIds
       .map((id) => workspaces.find((ws) => ws.id === id))
       .filter(Boolean) as Workspace[];
+    const childGroups = groups.filter((g) => g.parentGroupId === group.id);
 
     return (
       <View key={group.id} style={groupBorderStyle(group.color)}>
@@ -459,6 +460,7 @@ export default function WorkspacesScreen() {
             exiting={FadeOut.duration(animation.fast)}
             style={{ gap: spacing.sm }}
           >
+            {childGroups.map((child) => renderGroup(child, depth + 1))}
             {groupWorkspaces.map((ws) => (
               <WorkspaceItem
                 key={ws.id}
@@ -526,8 +528,8 @@ export default function WorkspacesScreen() {
           />
         }
       >
-        {/* Grouped sections */}
-        {groups.length > 0 && groups.map(renderGroup)}
+        {/* Grouped sections (top-level only; sub-categories render recursively inside) */}
+        {groups.length > 0 && groups.filter((g) => !g.parentGroupId).map((g) => renderGroup(g, 0))}
 
         {/* Ungrouped workspaces */}
         {ungroupedWorkspaces.length > 0 && (

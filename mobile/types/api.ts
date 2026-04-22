@@ -191,6 +191,8 @@ export interface WorkspaceGroup {
   workspaceIds: string[];
   /** Sort order position */
   order: number;
+  /** ID of the parent group if this is a sub-category; null or omitted = top-level */
+  parentGroupId?: string | null;
 }
 
 // ─── Templates ────────────────────────────────────────────

@@ -1609,10 +1609,17 @@ class CWMApp {
         workspaceItem.classList.add('dragging');
         return;
       }
+      const groupHeader = e.target.closest('.workspace-group-header');
+      if (groupHeader) {
+        e.dataTransfer.setData('cwm/group', groupHeader.dataset.groupId);
+        e.dataTransfer.effectAllowed = 'move';
+        groupHeader.classList.add('dragging');
+        return;
+      }
     });
 
     wsList.addEventListener('dragend', (e) => {
-      const el = e.target.closest('.ws-session-item, .workspace-item');
+      const el = e.target.closest('.ws-session-item, .workspace-item, .workspace-group-header');
       if (el) el.classList.remove('dragging');
     });
 
@@ -1638,14 +1645,14 @@ class CWMApp {
       }
       const groupHeader = e.target.closest('.workspace-group-header');
       if (groupHeader) {
-        if (e.dataTransfer.types.includes('cwm/workspace')) {
+        if (e.dataTransfer.types.includes('cwm/workspace') || e.dataTransfer.types.includes('cwm/group')) {
           e.preventDefault(); e.dataTransfer.dropEffect = 'move';
           groupHeader.classList.add('group-drop-target');
         }
         return;
       }
-      // List background drop (for ungrouping workspace)
-      if (!e.dataTransfer.types.includes('cwm/workspace')) return;
+      // List background drop (for ungrouping workspace OR un-nesting group)
+      if (!e.dataTransfer.types.includes('cwm/workspace') && !e.dataTransfer.types.includes('cwm/group')) return;
       if (e.target.closest('.workspace-item') || e.target.closest('.workspace-group-header')) return;
       e.preventDefault(); e.dataTransfer.dropEffect = 'move';
       wsList.classList.add('workspace-list-drop-target');
@@ -1728,17 +1735,28 @@ class CWMApp {
       if (groupHeader) {
         groupHeader.classList.remove('group-drop-target');
         const workspaceId = e.dataTransfer.getData('cwm/workspace');
-        if (workspaceId) { e.preventDefault(); this.moveWorkspaceToGroup(workspaceId, groupHeader.dataset.groupId); }
+        if (workspaceId) { e.preventDefault(); this.moveWorkspaceToGroup(workspaceId, groupHeader.dataset.groupId); return; }
+        const draggedGroupId = e.dataTransfer.getData('cwm/group');
+        if (draggedGroupId && draggedGroupId !== groupHeader.dataset.groupId) {
+          e.preventDefault(); this.moveGroupToGroup(draggedGroupId, groupHeader.dataset.groupId);
+        }
         return;
       }
 
-      // List background drop (ungroup workspace)
+      // List background drop (ungroup workspace OR un-nest group)
       wsList.classList.remove('workspace-list-drop-target');
       const workspaceId = e.dataTransfer.getData('cwm/workspace');
-      if (!workspaceId) return;
-      const groups = this.state.groups || [];
-      const inGroup = groups.find(g => (g.workspaceIds || []).includes(workspaceId));
-      if (inGroup) { e.preventDefault(); e.stopPropagation(); this.removeWorkspaceFromGroup(workspaceId); }
+      if (workspaceId) {
+        const groups = this.state.groups || [];
+        const inGroup = groups.find(g => (g.workspaceIds || []).includes(workspaceId));
+        if (inGroup) { e.preventDefault(); e.stopPropagation(); this.removeWorkspaceFromGroup(workspaceId); }
+        return;
+      }
+      const draggedGroupId = e.dataTransfer.getData('cwm/group');
+      if (draggedGroupId) {
+        const g = (this.state.groups || []).find(gr => gr.id === draggedGroupId);
+        if (g && g.parentGroupId) { e.preventDefault(); e.stopPropagation(); this.moveGroupToGroup(draggedGroupId, null); }
+      }
     });
 
     // ── SESSION LIST (main panel) ────────────────────────────
@@ -8878,47 +8896,60 @@ class CWMApp {
     // Split workspaces into grouped and ungrouped
     const allGroups = this.state.groups || [];
     // Filter hidden groups (unless showHidden is on)
-    const groups = allGroups.filter(g => this.state.showHidden || !this.state.hiddenGroups.has(g.id));
+    const visibleGroups = allGroups.filter(g => this.state.showHidden || !this.state.hiddenGroups.has(g.id));
     const groupedIds = new Set();
     allGroups.forEach(g => (g.workspaceIds || []).forEach(id => groupedIds.add(id)));
     const ungrouped = workspaces
       .filter(ws => !groupedIds.has(ws.id))
       .filter(ws => this.state.showHidden || !this.state.hiddenWorkspaces.has(ws.id));
 
-    let html = '';
+    // Build parent→children index for recursive render
+    const childGroupsByParent = new Map(); // parentId|null → [group]
+    visibleGroups.forEach(g => {
+      const key = g.parentGroupId || null;
+      if (!childGroupsByParent.has(key)) childGroupsByParent.set(key, []);
+      childGroupsByParent.get(key).push(g);
+    });
 
-    // Render categories (groups) at the top
-    groups.forEach(group => {
+    const renderGroup = (group, depth) => {
       const groupColor = colorMap[group.color] || colorMap.mauve;
       const groupWorkspaces = (group.workspaceIds || [])
         .map(id => workspaces.find(ws => ws.id === id))
         .filter(Boolean)
         .filter(ws => this.state.showHidden || !this.state.hiddenWorkspaces.has(ws.id));
+      const childGroups = childGroupsByParent.get(group.id) || [];
 
-      // Show empty groups too so user can drag workspaces into them
-      const groupCount = groupWorkspaces.length;
+      const groupCount = groupWorkspaces.length + childGroups.length;
       const isCollapsed = this._groupCollapseState && this._groupCollapseState[group.id] === true;
       const isGroupHidden = this.state.hiddenGroups.has(group.id);
-      const groupItemsHtml = groupCount > 0
-        ? groupWorkspaces.map(ws => renderWorkspaceItem(ws)).join('')
+      const childGroupsHtml = childGroups.map(g => renderGroup(g, depth + 1)).join('');
+      const childWorkspacesHtml = groupWorkspaces.map(ws => renderWorkspaceItem(ws)).join('');
+      const bodyHtml = (groupCount > 0)
+        ? (childGroupsHtml + childWorkspacesHtml)
         : '<div class="workspace-group-empty">Drag projects here</div>';
 
-      html += `
-        <div class="workspace-group${isGroupHidden ? ' hidden-item' : ''}" data-group-id="${group.id}">
-          <div class="workspace-group-header" data-group-id="${group.id}" style="--group-color: ${groupColor}">
+      return `
+        <div class="workspace-group${isGroupHidden ? ' hidden-item' : ''}" data-group-id="${group.id}" data-depth="${depth}">
+          <div class="workspace-group-header" data-group-id="${group.id}" draggable="true" style="--group-color: ${groupColor}; --group-depth: ${depth}">
             <span class="group-chevron${isCollapsed ? '' : ' open'}">&#9662;</span>
             <span class="group-color-dot" style="background: ${groupColor}"></span>
             <span class="group-name">${this.escapeHtml(group.name)}</span>
             <span class="group-count">${groupCount}</span>
           </div>
           <div class="workspace-group-items"${isCollapsed ? ' hidden' : ''}>
-            ${groupItemsHtml}
+            ${bodyHtml}
           </div>
         </div>`;
-    });
+    };
+
+    let html = '';
+
+    // Render top-level categories (groups with no parent)
+    const topLevelGroups = childGroupsByParent.get(null) || [];
+    topLevelGroups.forEach(group => { html += renderGroup(group, 0); });
 
     // Visual divider between categories and uncategorized projects
-    if (groups.length > 0 && ungrouped.length > 0) {
+    if (topLevelGroups.length > 0 && ungrouped.length > 0) {
       html += `<div class="sidebar-section-divider"><span class="sidebar-section-divider-label">Uncategorized</span></div>`;
     }
 
@@ -9023,11 +9054,12 @@ class CWMApp {
     this._renderContextItems(ws.name, items, x, y);
   }
 
-  async createGroup() {
+  async createGroup(parentGroupId = null) {
+    const parent = parentGroupId ? (this.state.groups || []).find(g => g.id === parentGroupId) : null;
     const result = await this.showPromptModal({
-      title: 'New Category',
+      title: parent ? `New Sub-Category in "${parent.name}"` : 'New Category',
       fields: [
-        { key: 'name', label: 'Category Name', placeholder: 'My Category', required: true },
+        { key: 'name', label: 'Category Name', placeholder: parent ? 'My Sub-Category' : 'My Category', required: true },
         { key: 'color', label: 'Color', type: 'color' },
       ],
       confirmText: 'Create',
@@ -9037,8 +9069,12 @@ class CWMApp {
     if (!result) return;
 
     try {
-      await this.api('POST', '/api/groups', { name: result.name, color: result.color || 'mauve' });
-      this.showToast('Category created', 'success');
+      await this.api('POST', '/api/groups', {
+        name: result.name,
+        color: result.color || 'mauve',
+        parentGroupId: parent ? parent.id : null,
+      });
+      this.showToast(parent ? 'Sub-category created' : 'Category created', 'success');
       await this.loadGroups();
       this.renderWorkspaces();
     } catch (err) {
@@ -9150,14 +9186,54 @@ class CWMApp {
     const group = groups.find(g => g.id === groupId);
     if (!group) return;
 
+    // Build descendants set so we don't offer self/descendants as a parent (would cycle)
+    const descendants = new Set([groupId]);
+    const queue = [groupId];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const g of groups) {
+        if (g.parentGroupId === cur && !descendants.has(g.id)) {
+          descendants.add(g.id);
+          queue.push(g.id);
+        }
+      }
+    }
+    const moveTargets = groups.filter(g => !descendants.has(g.id));
+    const moveItems = moveTargets.map(g => ({
+      label: g.name,
+      icon: '&#9673;',
+      action: () => this.moveGroupToGroup(groupId, g.id),
+    }));
+
     const items = [
       { label: 'Edit Category', icon: '&#9998;', action: () => this.renameGroup(groupId) },
+      { label: 'New Sub-Category...', icon: '&#43;', action: () => this.createGroup(groupId) },
       { type: 'sep' },
+      ...(moveItems.length > 0 ? [
+        { label: 'Move into...', icon: '&#8594;', disabled: true },
+        ...moveItems,
+        { type: 'sep' },
+      ] : []),
+      ...(group.parentGroupId ? [
+        { label: 'Move to Top Level', icon: '&#8592;', action: () => this.moveGroupToGroup(groupId, null) },
+        { type: 'sep' },
+      ] : []),
       { label: 'Hide Category', icon: '&#128065;', action: () => this.hideGroup(groupId) },
       { label: 'Delete Category', icon: '&#10005;', danger: true, action: () => this.deleteGroup(groupId) },
     ];
 
     this._renderContextItems(group.name, items, x, y);
+  }
+
+  async moveGroupToGroup(groupId, parentGroupId) {
+    try {
+      await this.api('PUT', `/api/groups/${groupId}`, { parentGroupId: parentGroupId || null });
+      this.showToast(parentGroupId ? 'Category nested' : 'Category moved to top level', 'success');
+      await this.loadGroups();
+      this.renderWorkspaces();
+    } catch (err) {
+      this.showToast(err.message || 'Failed to move category', 'error');
+    }
   }
 
   renderSessions() {
