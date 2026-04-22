@@ -1922,12 +1922,12 @@ class CWMApp {
      API HELPER
      ═══════════════════════════════════════════════════════════ */
 
-  async api(method, path, body) {
+  async api(method, path, body, reqOpts = {}) {
     const headers = { 'Content-Type': 'application/json' };
     if (this.state.token) {
       headers['Authorization'] = `Bearer ${this.state.token}`;
     }
-    const opts = { method, headers };
+    const opts = { method, headers, silent: !!reqOpts.silent };
     if (body && method !== 'GET') {
       opts.body = JSON.stringify(body);
     }
@@ -1945,14 +1945,18 @@ class CWMApp {
 
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || `Request failed (${res.status})`);
+        const err = new Error(errBody.error || `Request failed (${res.status})`);
+        err.status = res.status;
+        throw err;
       }
 
       // Handle 204 No Content
       if (res.status === 204) return {};
       return await res.json();
     } catch (err) {
-      if (err.message !== 'Unauthorized') {
+      // Suppress logging for opts.silent callers (used for polled endpoints
+      // that may 404 while the server is restarting with new routes).
+      if (err.message !== 'Unauthorized' && !opts.silent) {
         console.error(`API ${method} ${path}:`, err);
       }
       throw err;
@@ -3004,6 +3008,16 @@ class CWMApp {
 
     items.push({ type: 'sep' });
 
+    // Pin / Unpin as permanent tab
+    const isPinned = this._pinnedSessionIds && this._pinnedSessionIds.has(sessionId);
+    if (isPinned) {
+      items.push({ label: 'Unpin Terminal', icon: '📌', action: () => this.unpinSessionAsTab(sessionId) });
+    } else {
+      items.push({ label: 'Pin Terminal', icon: '📌', action: () => this.pinSessionAsTab(sessionId) });
+    }
+
+    items.push({ type: 'sep' });
+
     const isSessionHidden = this.state.hiddenSessions.has(sessionId);
     if (isSessionHidden) {
       items.push({ label: 'Unhide', icon: '&#128065;', action: () => this.unhideSession(sessionId) });
@@ -3015,6 +3029,26 @@ class CWMApp {
     items.push({ label: 'Remove from Project', icon: '&#10005;', danger: true, action: () => this.removeSessionFromWorkspace(sessionId) });
 
     return items;
+  }
+
+  /** Pin a session so it appears as a permanent tab on every app start. */
+  async pinSessionAsTab(sessionId) {
+    try {
+      await this.api('POST', '/api/pinned-terminals', { sessionId });
+      this.showToast('Session pinned', 'success');
+    } catch (err) {
+      this.showToast(err.message || 'Failed to pin session', 'error');
+    }
+  }
+
+  /** Remove a session's pinned-tab entry. */
+  async unpinSessionAsTab(sessionId) {
+    try {
+      await this.api('DELETE', `/api/pinned-terminals/by-session/${encodeURIComponent(sessionId)}`);
+      this.showToast('Session unpinned', 'info');
+    } catch (err) {
+      this.showToast(err.message || 'Failed to unpin session', 'error');
+    }
   }
 
   showContextMenu(sessionId, x, y) {
@@ -3651,6 +3685,7 @@ class CWMApp {
       { key: 'paneColorHighlights', label: 'Pane Color Highlights', description: 'Color-coded left border on terminal pane headers, with matching pips in sidebar', category: 'Terminal' },
       { key: 'activityIndicators', label: 'Activity Indicators', description: 'Show real-time activity labels (Reading, Writing, etc.) on pane headers', category: 'Terminal' },
       { key: 'autoOpenTerminal', label: 'Auto-open Terminal on Start', description: 'Automatically open a terminal when starting a session', category: 'Terminal' },
+      { key: 'pinnedTerminals', label: 'Pinned Terminals', description: 'Sessions that appear as permanent tabs on every app start. Right-click a session in the sidebar to pin it. Unpin below or by clicking × on the pinned tab.', category: 'Terminal', type: 'pinned-terminals' },
       { key: 'completionNotifications', label: 'Completion Notifications', description: 'Sound and toast when a background terminal finishes', category: 'Notifications' },
       { key: 'sessionCountInHeader', label: 'Session Count in Header', description: 'Show running/total session stats in the header bar', category: 'Interface' },
       { key: 'confirmBeforeClose', label: 'Confirm Before Close', description: 'Ask for confirmation before closing terminal panes', category: 'Interface' },
@@ -4225,6 +4260,17 @@ class CWMApp {
                 <span class="settings-server-text-status" id="server-text-status-${item.key}" style="font-size:11px;opacity:0.6;"></span>
               </div>
             </div>`;
+        } else if (item.type === 'pinned-terminals') {
+          html += `
+            <div class="settings-row" data-setting-key="${item.key}" style="flex-direction:column;align-items:stretch;gap:10px;padding:10px 0;">
+              <div class="settings-row-info">
+                <div class="settings-row-label">${this.escapeHtml(item.label)}</div>
+                <div class="settings-row-desc">${this.escapeHtml(item.description)}</div>
+              </div>
+              <div id="pinned-terminals-list" style="display:flex;flex-direction:column;gap:6px;">
+                <div style="font-size:11px;opacity:0.5;">Loading…</div>
+              </div>
+            </div>`;
         } else if (item.type === 'tunnel') {
           html += `
             <div class="settings-row" data-setting-key="${item.key}" style="flex-direction:column;align-items:flex-start;gap:8px;padding:10px 0;">
@@ -4499,6 +4545,44 @@ class CWMApp {
         if (statusEl) { statusEl.textContent = 'could not load'; }
       }
     });
+
+    // ── Pinned Terminals controls ──────────────────────────
+    const ptList = document.getElementById('pinned-terminals-list');
+    if (ptList) {
+      const renderPinList = (pins) => {
+        if (!pins || pins.length === 0) {
+          ptList.innerHTML = `<div style="font-size:11px;opacity:0.5;">No pinned terminals. Right-click a session in the sidebar and choose <b>Pin Terminal</b> to add one.</div>`;
+          return;
+        }
+        ptList.innerHTML = pins.map(p => `
+          <div class="pinned-terminal-row" data-pin-id="${this.escapeHtml(p.id)}" data-session-id="${this.escapeHtml(p.sessionId)}" style="display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--surface0);border-radius:6px;">
+            <span style="font-size:13px;flex-shrink:0;">📌</span>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(p.name)}</div>
+              <div style="font-size:11px;opacity:0.6;font-family:var(--font-mono,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(p.command || 'claude')}${p.workingDir ? '  ·  ' + this.escapeHtml(p.workingDir) : ''}</div>
+            </div>
+            <button class="btn btn-ghost btn-sm pinned-terminal-remove" data-session-id="${this.escapeHtml(p.sessionId)}" title="Unpin" style="font-size:11px;flex-shrink:0;">Remove</button>
+          </div>
+        `).join('');
+        ptList.querySelectorAll('.pinned-terminal-remove').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const sessionId = btn.dataset.sessionId;
+            btn.disabled = true;
+            try {
+              await this.api('DELETE', `/api/pinned-terminals/by-session/${encodeURIComponent(sessionId)}`);
+              this.showToast('Session unpinned', 'info');
+            } catch (err) {
+              this.showToast(err.message || 'Failed to unpin', 'error');
+              btn.disabled = false;
+            }
+          });
+        });
+      };
+
+      this.api('GET', '/api/pinned-terminals')
+        .then(resp => renderPinList((resp && resp.pinnedTerminals) || []))
+        .catch(() => { ptList.innerHTML = `<div style="font-size:11px;color:var(--red);">Failed to load.</div>`; });
+    }
   }
 
   /** Filter settings from search input */
@@ -8431,6 +8515,14 @@ class CWMApp {
       case 'session:updated':
         this._throttledLoadSessions();
         this._throttledLoadStats();
+        // Keep pinned tab names in sync when the underlying session is
+        // renamed / reconfigured, and drop pinned tabs whose session was
+        // deleted (the server prunes these on next read anyway).
+        if (data.type === 'session:updated' || data.type === 'session:deleted') {
+          this._reconcilePinnedTabs()
+            .then(() => this.renderTerminalGroupTabs())
+            .catch(() => {});
+        }
         break;
       case 'workspace:created':
       case 'workspace:deleted':
@@ -8454,6 +8546,20 @@ class CWMApp {
       case 'tunnel:opened':
       case 'tunnel:closed':
         if (this.state.viewMode === 'resources') this.fetchResources();
+        break;
+      case 'pinnedTerminal:created':
+      case 'pinnedTerminal:updated':
+      case 'pinnedTerminal:deleted':
+        this._reconcilePinnedTabs()
+          .then(() => {
+            this.renderTerminalGroupTabs();
+            // If a settings panel is open, re-render so the pin list reflects the change
+            if (this.els && this.els.settingsOverlay && !this.els.settingsOverlay.hidden) {
+              const search = this.els.settingsSearchInput ? this.els.settingsSearchInput.value : '';
+              this.renderSettingsBody(search.toLowerCase());
+            }
+          })
+          .catch(e => console.error('[pinned-terminals] SSE reconcile:', e));
         break;
       case 'namedTunnel:status': {
         // Update status display if the settings panel is currently open
@@ -12606,6 +12712,18 @@ class CWMApp {
       this._tabFolders = [];
       this._activeGroupId = 'tg_default';
     }
+
+    // Strip any stale pinned tab groups from disk; they are reconciled
+    // from /api/pinned-terminals and live only in memory.
+    this._tabGroups = this._tabGroups.filter(g => !g.id || !g.id.startsWith('tg_pin_'));
+    if (this._tabGroups.length === 0) {
+      this._tabGroups = [{ id: 'tg_default', name: 'Main', panes: [] }];
+      this._activeGroupId = 'tg_default';
+    }
+
+    // Reconcile pinned-terminal tab groups from server config (non-fatal on error).
+    await this._reconcilePinnedTabs().catch(e => console.error('[pinned-terminals] reconcile:', e));
+
     this.renderTerminalGroupTabs();
 
     // Restore panes for the active group on initial load
@@ -12641,11 +12759,16 @@ class CWMApp {
       const tp = this.terminalPanes.find((_, i) => p.slot === i);
       return tp !== null;
     });
-    return `<button class="terminal-group-tab${isActive ? ' active' : ''}" data-group-id="${g.id}">
+    const isPinned = !!(g._pinned || (g.id && g.id.startsWith('tg_pin_')));
+    const pinIcon = isPinned
+      ? `<span class="terminal-group-tab-pin" title="Pinned terminal" aria-label="Pinned">📌</span>`
+      : '';
+    const closeTitle = isPinned ? 'Unpin terminal' : 'Close tab';
+    return `<button class="terminal-group-tab${isActive ? ' active' : ''}${isPinned ? ' pinned' : ''}" data-group-id="${g.id}">
       <span class="terminal-group-tab-dot${hasActive ? '' : ' inactive'}"></span>
-      <span class="terminal-group-tab-name">${this.escapeHtml(g.name)}</span>
+      ${pinIcon}<span class="terminal-group-tab-name">${this.escapeHtml(g.name)}</span>
       ${paneCount > 0 ? `<span class="terminal-group-tab-count">${paneCount}</span>` : ''}
-      <span class="terminal-group-tab-close" data-group-id="${g.id}" title="Close tab">&times;</span>
+      <span class="terminal-group-tab-close" data-group-id="${g.id}" title="${closeTitle}">&times;</span>
     </button>`;
   }
 
@@ -12932,9 +13055,42 @@ class CWMApp {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation(); // Don't switch to the tab
         const groupId = btn.dataset.groupId;
+        const group = this._tabGroups.find(g => g.id === groupId);
+        if (group && (group._pinned || (group.id && group.id.startsWith('tg_pin_')))) {
+          await this._unpinFromTab(group);
+          return;
+        }
         await this.closeTabGroupWithConfirmation(groupId);
       });
     });
+  }
+
+  /**
+   * Confirm and remove a pinned terminal from the saved configuration.
+   * The server emits pinnedTerminal:deleted, which triggers reconcile + re-render.
+   */
+  async _unpinFromTab(group) {
+    const sessionId = group._pinSessionId;
+    const pinId = group._pinId || (group.id || '').replace(/^tg_pin_/, '');
+    if (!sessionId && !pinId) return;
+    const choice = await this.showChoiceModal({
+      title: 'Unpin terminal',
+      message: `Remove "${group.name}" from pinned terminals? The session stays — it just won't auto-open as a tab anymore.`,
+      actions: [
+        { label: 'Cancel', value: 'cancel', class: 'btn-secondary' },
+        { label: 'Unpin', value: 'unpin', class: 'btn-danger' },
+      ],
+    }).catch(() => 'cancel');
+    if (choice !== 'unpin') return;
+    try {
+      if (sessionId) {
+        await this.api('DELETE', `/api/pinned-terminals/by-session/${encodeURIComponent(sessionId)}`);
+      } else {
+        await this.api('DELETE', `/api/pinned-terminals/${encodeURIComponent(pinId)}`);
+      }
+    } catch (err) {
+      this.showToast(err.message || 'Failed to unpin terminal', 'error');
+    }
   }
 
   switchTerminalGroup(groupId) {
@@ -13579,13 +13735,92 @@ class CWMApp {
     this._layoutSaveTimer = setTimeout(async () => {
       this.saveCurrentGroupPanes();
       try {
+        // Pinned tab groups are reconciled from /api/pinned-terminals on
+        // every boot — never persist them to layout, or rename/removal
+        // wouldn't take effect.
+        const persistedTabGroups = this._tabGroups.filter(g => !g.id || !g.id.startsWith('tg_pin_'));
+        const persistedActiveGroupId = (this._activeGroupId && this._activeGroupId.startsWith('tg_pin_'))
+          ? (persistedTabGroups[0] && persistedTabGroups[0].id) || null
+          : this._activeGroupId;
         await this.api('PUT', '/api/layout', {
-          tabGroups: this._tabGroups,
+          tabGroups: persistedTabGroups,
           tabFolders: this._tabFolders,
-          activeGroupId: this._activeGroupId,
+          activeGroupId: persistedActiveGroupId,
         });
       } catch (_) {}
     }, 500);
+  }
+
+  /**
+   * Reconcile pinned-terminal tab groups against /api/pinned-terminals.
+   * Each pin references a real session; the tab wraps that session with
+   * its full spawn options so the pinned terminal resumes exactly like
+   * opening the session from the sidebar. Pinned tab groups are never
+   * persisted to layout — they are rebuilt from pin config on every boot.
+   */
+  async _reconcilePinnedTabs() {
+    let pins;
+    try {
+      const resp = await this.api('GET', '/api/pinned-terminals', null, { silent: true });
+      pins = (resp && resp.pinnedTerminals) || [];
+    } catch (_) {
+      return;
+    }
+
+    // Expose pinned-status so the session context menu can toggle its label.
+    this._pinnedSessionIds = new Set(pins.map(p => p.sessionId));
+
+    const wantedIds = new Set();
+    for (const pin of pins) {
+      const groupId = `tg_pin_${pin.id}`;
+      wantedIds.add(groupId);
+      const spawnOpts = {};
+      if (pin.resumeSessionId) spawnOpts.resumeSessionId = pin.resumeSessionId;
+      if (pin.workingDir) spawnOpts.cwd = pin.workingDir;
+      if (pin.command) spawnOpts.command = pin.command;
+      if (pin.bypassPermissions) spawnOpts.bypassPermissions = true;
+      if (pin.verbose) spawnOpts.verbose = true;
+      if (pin.model) spawnOpts.model = pin.model;
+      if (pin.agentTeams) spawnOpts.agentTeams = true;
+
+      const paneSpec = { slot: 0, sessionId: pin.sessionId, sessionName: pin.name, spawnOpts };
+      const existing = this._tabGroups.find(g => g.id === groupId);
+      if (existing) {
+        existing.name = pin.name;
+        existing._pinned = true;
+        existing._pinId = pin.id;
+        existing._pinSessionId = pin.sessionId;
+        existing.panes = [paneSpec];
+      } else {
+        this._tabGroups.push({
+          id: groupId,
+          name: pin.name,
+          panes: [paneSpec],
+          _pinned: true,
+          _pinId: pin.id,
+          _pinSessionId: pin.sessionId,
+        });
+      }
+    }
+
+    // Remove pinned tab groups whose pin no longer exists. Dispose any
+    // live PTYs first so we don't leak WebSocket connections.
+    const stale = this._tabGroups.filter(g => g.id && g.id.startsWith('tg_pin_') && !wantedIds.has(g.id));
+    for (const g of stale) {
+      this._disposeGroupCache(g.id);
+      if (g.id === this._activeGroupId) {
+        for (let i = 0; i < CWMApp.MAX_PANES; i++) {
+          if (this.terminalPanes[i]) {
+            this.terminalPanes[i].dispose();
+            this.terminalPanes[i] = null;
+          }
+        }
+      }
+    }
+    this._tabGroups = this._tabGroups.filter(g => !stale.includes(g));
+    if (stale.some(g => g.id === this._activeGroupId)) {
+      this._activeGroupId = (this._tabGroups[0] && this._tabGroups[0].id) || null;
+    }
   }
 
 
@@ -14323,23 +14558,36 @@ class CWMApp {
       const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || '');
       return m ? [parseInt(m[1],16), parseInt(m[2],16), parseInt(m[3],16)] : [200,200,200];
     };
-    const themeColors = {
-      project: px('--mauve') || '#cba6f7',
-      session: px('--blue') || '#89b4fa',
-      file: px('--green') || '#a6e3a1',
-      accent: px('--accent') || '#cba6f7',
-      text: px('--text') || '#cdd6f4',
-      textDim: px('--text-secondary') || '#bac2de',
-      textMuted: px('--text-muted') || '#7f849c',
-      bgTert: px('--bg-tertiary') || '#11111b',
+    // Blend an rgb triple toward a neutral grey to desaturate.
+    const desaturate = (rgb, amount) => rgb.map((c, i) => {
+      const grey = 150; // slightly-cool neutral
+      return Math.round(c + (grey - c) * amount);
+    });
+    // Raw theme tokens (bright); desaturated variants for the vast majority of nodes.
+    const bright = {
+      project: hexToRgb(px('--mauve') || '#cba6f7'),
+      session: hexToRgb(px('--blue') || '#89b4fa'),
+      file: hexToRgb(px('--green') || '#a6e3a1'),
+      accent: hexToRgb(px('--accent') || '#cba6f7'),
+      text: hexToRgb(px('--text') || '#cdd6f4'),
+      textDim: hexToRgb(px('--text-secondary') || '#bac2de'),
+      textMuted: hexToRgb(px('--text-muted') || '#7f849c'),
     };
-    const rgba = (name, a) => {
-      const [r,g,b] = hexToRgb(themeColors[name] || '#888');
-      return `rgba(${r},${g},${b},${a})`;
+    const muted = {
+      project: desaturate(bright.project, 0.45),
+      session: desaturate(bright.session, 0.45),
+      file:    desaturate(bright.file,    0.45),
     };
-    this._brainTheme = themeColors;
+    const rgbaFrom = ([r, g, b], a) => `rgba(${r},${g},${b},${a})`;
+    this._brainTheme = { bright, muted };
 
     const isFocused = (id) => !this._brainFocusedIds || this._brainFocusedIds.has(id);
+    const rgbaNode = (node, focusedEmphasis) => {
+      const dim = this._brainFocusedIds && !isFocused(node.id);
+      if (dim) return rgbaFrom(muted[node.type] || bright.textMuted, 0.12);
+      if (focusedEmphasis) return rgbaFrom(bright.accent, 0.95);
+      return rgbaFrom(muted[node.type] || bright.textMuted, 0.85);
+    };
 
     const rect = wrap.getBoundingClientRect();
     const fg = ForceGraph()(host)
@@ -14348,29 +14596,28 @@ class CWMApp {
       .backgroundColor('rgba(0,0,0,0)')
       .nodeId('id')
       .nodeLabel(n => `${n.type.toUpperCase()} · ${n.label} · w ${n.weight ?? 1}`)
-      .nodeVal(n => 2 + Math.sqrt(n.weight || 1) * 0.9)
-      .nodeColor(n => {
-        const dim = this._brainFocusedIds && !isFocused(n.id);
-        const colorName = n.type in themeColors ? n.type : 'textMuted';
-        return rgba(colorName, dim ? 0.12 : 0.95);
-      })
-      .nodeRelSize(4)
+      // Size by sqrt(weight) so hubs pop without dwarfing leaves.
+      // nodeVal * nodeRelSize defines the hit-test radius; our custom draw matches.
+      .nodeVal(n => Math.max(1, Math.sqrt(n.weight || 1)))
+      .nodeRelSize(3)
+      .nodeColor(() => 'rgba(0,0,0,0)') // unused — we do the full draw in nodeCanvasObject
       .linkColor(l => {
         const s = typeof l.source === 'object' ? l.source.id : l.source;
         const t = typeof l.target === 'object' ? l.target.id : l.target;
         const visible = isFocused(s) && isFocused(t);
         if (this._brainFocusedIds) {
           return visible
-            ? (l.type === 'file-file' ? rgba('accent', 0.8) : rgba('textMuted', 0.8))
-            : 'rgba(255,255,255,0.03)';
+            ? (l.type === 'file-file' ? rgbaFrom(bright.accent, 0.55) : rgbaFrom(bright.textMuted, 0.7))
+            : 'rgba(255,255,255,0.02)';
         }
-        return l.type === 'file-file' ? rgba('accent', 0.35) : rgba('textMuted', 0.14);
+        // Subtle but visible default links.
+        return l.type === 'file-file' ? rgbaFrom(bright.accent, 0.22) : rgbaFrom(bright.textMuted, 0.18);
       })
       .linkWidth(l => {
-        if (l.type === 'file-file') return Math.min(0.5 + (l.weight || 1) * 0.25, 2.5);
-        return Math.min(0.4 + (l.weight || 1) / 20, 1.8);
+        if (l.type === 'file-file') return Math.min(0.5 + (l.weight || 1) * 0.15, 1.6);
+        return 0.55;
       })
-      .linkCurvature(l => (l.type === 'file-file' ? 0.15 : 0))
+      .linkCurvature(l => (l.type === 'file-file' ? 0.18 : 0))
       .onNodeClick(node => {
         this._focusBrainNode(node);
         this._inspectBrainNode(node);
@@ -14384,47 +14631,95 @@ class CWMApp {
         this._brainHoveredId = node ? node.id : null;
         host.style.cursor = node ? 'pointer' : 'default';
       })
-      .cooldownTicks(120)
-      .d3AlphaDecay(0.022)
-      .d3VelocityDecay(0.38);
+      // Calm physics — warmup off-screen, cooldown early, soft damping.
+      .warmupTicks(100)
+      .cooldownTicks(300)
+      .d3AlphaDecay(0.012)
+      .d3VelocityDecay(0.55);
 
-    // Soft halo glow on top of default node circles (additive).
-    // Nodes may not be positioned yet on the first tick — guard everything.
-    fg.nodeCanvasObjectMode(() => 'after');
-    fg.nodeCanvasObject((node, ctx) => {
+    // Full custom node draw — gradient orb with inner highlight, soft
+    // ambient halo, accent glow on hover/focused root. Labels fade in
+    // with zoom (Obsidian's "text fade threshold" pattern).
+    fg.nodeCanvasObjectMode(() => 'replace');
+    fg.nodeCanvasObject((node, ctx, globalScale) => {
       if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
+
       const focused = isFocused(node.id);
       const dim = this._brainFocusedIds && !focused;
-      if (dim) return;
-
-      const colorName = node.type in themeColors ? node.type : 'textMuted';
       const hovered = this._brainHoveredId === node.id;
-      const coreR = 2 + Math.sqrt(node.weight || 1) * 0.9;
-      const haloR = coreR * (hovered ? 4.2 : 2.8);
-      if (!Number.isFinite(haloR) || haloR <= 0) return;
+      const isRoot = node.id === this._brainFocusedRootId;
+      const emphasized = hovered || isRoot;
 
-      const prevAlpha = ctx.globalAlpha;
+      const baseRgb = muted[node.type] || bright.textMuted;
+      const accentRgb = emphasized ? bright.accent : baseRgb;
+      // Match force-graph's default hit-target size: r = nodeRelSize * sqrt(nodeVal)
+      // where nodeVal = sqrt(weight). So r = 3 * sqrt(sqrt(weight)).
+      // Clamp so enormous projects don't dominate the canvas.
+      const valRoot = Math.pow(Math.max(1, node.weight || 1), 0.25);
+      const r = Math.min(3 * valRoot, 22);
+      if (!Number.isFinite(r) || r <= 0) return;
+
+      const alpha = dim ? 0.2 : 1;
+      const prev = ctx.globalAlpha;
+
+      // ─── Neuron-style rendering ───
+      // Soft bioluminescent blob: NO hard edges anywhere. The visible shape
+      // emerges purely from the alpha falloff of layered radial gradients.
+      // No circle outlines, no arcs to fill — just gradient-filled squares
+      // blended additively so overlapping neurons brighten naturally.
+      // Minimum-glow rendering: flat-ish soft dot, normal blending,
+      // tiny halo only on hover/focused-root. No additive overlap,
+      // no aura field, no specular, no rim.
+      const bodyColor = emphasized ? bright.accent : accentRgb;
+
+      // Small hover/focus halo — only appears when emphasized.
+      if (emphasized && !dim) {
+        const haloR = r * 2.2;
+        if (Number.isFinite(haloR) && haloR > 0) {
+          try {
+            const halo = ctx.createRadialGradient(node.x, node.y, Math.max(r * 0.5, 0.1), node.x, node.y, haloR);
+            halo.addColorStop(0, rgbaFrom(bright.accent, 0.28));
+            halo.addColorStop(1, rgbaFrom(bright.accent, 0));
+            ctx.fillStyle = halo;
+            ctx.fillRect(node.x - haloR, node.y - haloR, haloR * 2, haloR * 2);
+          } catch (_) {}
+        }
+      }
+
+      // Body — soft blob with mild edge fade. No hot center, no nucleus.
+      const bodyR = r * 1.1;
       try {
-        const grad = ctx.createRadialGradient(node.x, node.y, Math.max(coreR * 0.8, 0.1), node.x, node.y, haloR);
-        grad.addColorStop(0, rgba(colorName, hovered ? 0.7 : 0.45));
-        grad.addColorStop(1, rgba(colorName, 0));
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(node.x, node.y, haloR, 0, Math.PI * 2);
-        ctx.fill();
-      } catch (_) { /* defensive: some browsers balk on degenerate gradients */ }
-      ctx.globalAlpha = prevAlpha;
+        const body = ctx.createRadialGradient(node.x, node.y, 0, node.x, node.y, bodyR);
+        body.addColorStop(0, rgbaFrom(bodyColor, alpha * 0.95));
+        body.addColorStop(0.7, rgbaFrom(bodyColor, alpha * 0.7));
+        body.addColorStop(1, rgbaFrom(bodyColor, 0));
+        ctx.fillStyle = body;
+        ctx.fillRect(node.x - bodyR, node.y - bodyR, bodyR * 2, bodyR * 2);
+      } catch (_) {
+        ctx.fillStyle = rgbaFrom(bodyColor, alpha * 0.8);
+        ctx.fillRect(node.x - bodyR, node.y - bodyR, bodyR * 2, bodyR * 2);
+      }
 
-      // Label for projects and prominent/focused/hovered nodes
-      if (node.type === 'project' || hovered || focused || (node.weight || 0) >= 40) {
-        ctx.font = '11px JetBrains Mono, monospace';
+      // 6. Labels — zoom-gated (Obsidian-style fade-in)
+      const LOD_MIN = 1.2;
+      const LOD_FULL = 2.0;
+      const alwaysLabel = isRoot || node.type === 'project' || hovered;
+      let labelAlpha = 0;
+      if (alwaysLabel) labelAlpha = dim ? 0 : 1;
+      else if (globalScale >= LOD_MIN) labelAlpha = Math.min(1, (globalScale - LOD_MIN) / (LOD_FULL - LOD_MIN));
+      if (labelAlpha > 0.01 && !dim) {
+        const fontSize = Math.max(10 / globalScale, 2);
+        ctx.font = `${fontSize}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillStyle = themeColors.textDim;
-        ctx.globalAlpha = 0.95;
-        ctx.fillText((node.label || '').slice(0, 32), node.x, node.y + coreR + 3);
-        ctx.globalAlpha = prevAlpha;
+        // Subtle text shadow so labels read on busy backgrounds
+        ctx.fillStyle = 'rgba(0,0,0,0.5)';
+        ctx.fillText((node.label || '').slice(0, 32), node.x + 0.5, node.y + r + 3.5);
+        ctx.fillStyle = rgbaFrom(emphasized ? bright.text : bright.textDim, labelAlpha * 0.95);
+        ctx.fillText((node.label || '').slice(0, 32), node.x, node.y + r + 3);
       }
+
+      ctx.globalAlpha = prev;
     });
 
     fg.graphData({ nodes, links });
@@ -14445,11 +14740,44 @@ class CWMApp {
     this._brainGraphLinks = links;
     this._brainGraphHost = host;
 
-    // Physics tuning — softer, more spacious, brain-like
+    // Physics — Obsidian-calm: strong repel with a cap, short links for
+    // file-file clusters, longer for hierarchy. Collision force prevents
+    // overlap (simple O(n²); fine up to ~800 nodes).
     try {
-      fg.d3Force('charge').strength(-140).distanceMax(420);
-      fg.d3Force('link').distance(l => l.type === 'file-file' ? 35 : 60).strength(l => l.type === 'file-file' ? 0.5 : 0.8);
+      fg.d3Force('charge').strength(-160).distanceMax(320);
+      fg.d3Force('link').distance(l => l.type === 'file-file' ? 28 : 55).strength(l => l.type === 'file-file' ? 0.45 : 0.75);
     } catch (_) {}
+
+    const collide = (function() {
+      let nodes;
+      const radiusOf = (n) => Math.min(3 * Math.pow(Math.max(1, n.weight || 1), 0.25), 22);
+      function force(alpha) {
+        if (!nodes) return;
+        const padding = 2;
+        for (let i = 0; i < nodes.length; i++) {
+          const a = nodes[i];
+          if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) continue;
+          const ra = radiusOf(a) + padding;
+          for (let j = i + 1; j < nodes.length; j++) {
+            const b = nodes[j];
+            if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
+            const rb = radiusOf(b) + padding;
+            let dx = b.x - a.x, dy = b.y - a.y;
+            let d2 = dx * dx + dy * dy;
+            const min = ra + rb;
+            if (d2 > min * min) continue;
+            const d = Math.sqrt(d2) || 0.01;
+            const push = ((min - d) / d) * alpha * 0.5;
+            dx *= push; dy *= push;
+            a.x -= dx; a.y -= dy;
+            b.x += dx; b.y += dy;
+          }
+        }
+      }
+      force.initialize = function(n) { nodes = n; };
+      return force;
+    })();
+    try { fg.d3Force('collide', collide); } catch (_) {}
 
     // Filter counts + meta
     const counts = { project: 0, session: 0, file: 0 };
@@ -14469,13 +14797,15 @@ class CWMApp {
   _focusBrainNode(node) {
     if (!node) {
       this._brainFocusedIds = null;
+      this._brainFocusedRootId = null;
     } else {
       const ids = new Set([node.id]);
       const neighbors = this._brainAdj && this._brainAdj.get(node.id);
       if (neighbors) for (const n of neighbors) ids.add(n);
       this._brainFocusedIds = ids;
+      this._brainFocusedRootId = node.id;
     }
-    // Nudge force-graph to redraw via tiny alpha kick — canvas redraws every tick anyway
+    // Nudge force-graph to redraw — canvas redraws every tick anyway
     if (this._brainGraphInstance) {
       try { this._brainGraphInstance.d3ReheatSimulation && this._brainGraphInstance.d3ReheatSimulation(); } catch (_) {}
     }

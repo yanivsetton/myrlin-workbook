@@ -10403,11 +10403,15 @@ time, .timestamp, .duration {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  background:
-    radial-gradient(ellipse at center,
-      color-mix(in srgb, var(--bg-primary) 92%, var(--accent)) 0%,
-      var(--bg-primary) 70%
+  background-color: var(--bg-primary);
+  /* Subtle dot grid — grounds the infinite canvas without competing with nodes */
+  background-image:
+    radial-gradient(
+      circle at 50% 50%,
+      color-mix(in srgb, var(--text-primary) 4%, transparent) 1px,
+      transparent 1.5px
     );
+  background-size: 28px 28px;
 }
 
 .brain-canvas-wrap canvas {
@@ -10622,15 +10626,29 @@ time, .timestamp, .duration {
   color: var(--text-muted);
 }
 
-/* Subtle canvas depth — soft inner vignette */
+/* Soft radial vignette — depth without competing with nodes */
 .brain-canvas-wrap::after {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
   background:
-    radial-gradient(ellipse at center,
-      transparent 40%,
-      color-mix(in srgb, var(--bg-primary) 35%, transparent) 100%
+    radial-gradient(ellipse 70% 80% at 50% 50%,
+      transparent 55%,
+      color-mix(in srgb, var(--bg-primary) 80%, black) 100%
     );
+  z-index: 1;
+}
+
+/* Keep canvas above the dot grid but below the vignette */
+.brain-canvas-wrap canvas {
+  position: relative;
+  z-index: 0;
+}
+
+/* Frosted-glass sidebar so graph reads as hero */
+.brain-sidebar {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
 }

@@ -1336,6 +1336,70 @@ app.delete('/api/sessions/:id', requireAuth, (req, res) => {
   return res.json({ success: true });
 });
 
+// ─── Pinned Terminals ─────────────────────────────────────
+// Pins reference sessions by id. Each pinned session becomes a permanent
+// tab that auto-opens on boot. List results enrich the pin with the
+// linked session's name/command/workingDir so the UI can render without
+// a second round-trip.
+
+function enrichPinnedTerminal(store, pin) {
+  const session = store.getSession(pin.sessionId);
+  if (!session) return null;
+  return {
+    id: pin.id,
+    sessionId: pin.sessionId,
+    createdAt: pin.createdAt,
+    name: session.name || session.id,
+    command: session.command || 'claude',
+    workingDir: session.workingDir || '',
+    resumeSessionId: session.resumeSessionId || null,
+    bypassPermissions: !!session.bypassPermissions,
+    verbose: !!session.verbose,
+    model: session.model || null,
+    agentTeams: !!session.agentTeams,
+  };
+}
+
+app.get('/api/pinned-terminals', requireAuth, (req, res) => {
+  const store = getStore();
+  // Drop pins whose session is gone so the UI doesn't show orphans.
+  store.pruneOrphanPinnedTerminals();
+  const pins = store.getPinnedTerminals()
+    .map(p => enrichPinnedTerminal(store, p))
+    .filter(Boolean);
+  return res.json({ pinnedTerminals: pins });
+});
+
+app.post('/api/pinned-terminals', requireAuth, (req, res) => {
+  const { sessionId } = req.body || {};
+  if (!sessionId || typeof sessionId !== 'string') {
+    return res.status(400).json({ error: 'sessionId is required.' });
+  }
+  const store = getStore();
+  const session = store.getSession(sessionId);
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found.' });
+  }
+  const pin = store.addPinnedTerminal({ sessionId });
+  const enriched = enrichPinnedTerminal(store, pin);
+  return res.status(201).json({ pinnedTerminal: enriched });
+});
+
+app.delete('/api/pinned-terminals/:id', requireAuth, (req, res) => {
+  const store = getStore();
+  const removed = store.removePinnedTerminal(req.params.id);
+  if (!removed) return res.status(404).json({ error: 'Pinned terminal not found.' });
+  return res.json({ success: true });
+});
+
+// Unpin by sessionId — lets the UI toggle without tracking the pin id.
+app.delete('/api/pinned-terminals/by-session/:sessionId', requireAuth, (req, res) => {
+  const store = getStore();
+  const removed = store.removePinnedTerminalBySession(req.params.sessionId);
+  if (!removed) return res.status(404).json({ error: 'Session is not pinned.' });
+  return res.json({ success: true });
+});
+
 /**
  * POST /api/sessions/:id/start
  * Launch the session process and mark it as recently used.
@@ -5458,6 +5522,9 @@ function attachStoreEvents() {
     'docs:updated',
     'template:created',
     'template:deleted',
+    'pinnedTerminal:created',
+    'pinnedTerminal:updated',
+    'pinnedTerminal:deleted',
   ];
 
   for (const eventName of events) {
