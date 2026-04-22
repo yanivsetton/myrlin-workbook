@@ -18,6 +18,9 @@ const { setupAuth, requireAuth, isValidToken, addToken, generateToken, isRateLim
 const { setupPairing, detectAllUrls } = require('./pairing');
 const { setupPushRoutes, setupPushListeners } = require('./push');
 const { setupDeviceRoutes } = require('./device-manager');
+const brainDb = require('./brain/brain-db');
+const brainGraph = require('./brain/graph-builder');
+const brainQuery = require('./brain/query');
 const { getStore } = require('../state/store');
 const { launchSession, stopSession, restartSession } = require('../core/session-manager');
 const { backupFrontend, restoreFrontend, getBackupStatus } = require('./backup');
@@ -494,7 +497,7 @@ app.get('/api/workspaces/:id', requireAuth, (req, res) => {
  * Body: { name, description?, color? }
  */
 app.post('/api/workspaces', requireAuth, (req, res) => {
-  const { name, description, color } = req.body || {};
+  const { name, description, color, icon } = req.body || {};
 
   if (!name || typeof name !== 'string' || name.trim().length === 0) {
     return res.status(400).json({ error: 'Workspace name is required.' });
@@ -508,6 +511,7 @@ app.post('/api/workspaces', requireAuth, (req, res) => {
     name: name.trim(),
     description: description || '',
     color: color || 'cyan',
+    icon: icon || null,
   });
 
   return res.status(201).json({ workspace });
@@ -977,6 +981,55 @@ app.put('/api/td/binary', requireAuth, async (req, res) => {
 // ──────────────────────────────────────────────────────────
 
 /**
+ * GET /api/brain/stats
+ * Returns claude-mem DB availability + high-level counts.
+ * Used by the Brain tab header strip.
+ */
+app.get('/api/brain/stats', requireAuth, (req, res) => {
+  return res.json({
+    status: brainDb.status(),
+    stats: brainDb.getStats(),
+    projects: brainDb.getProjectsBreakdown(50),
+  });
+});
+
+/**
+ * GET /api/brain/graph
+ * Query: scope=default (only scope supported at this commit)
+ *        topFiles=50
+ *        force=1 to bypass the 60s cache
+ * Returns { nodes, edges, meta } ready for force-graph.
+ */
+app.get('/api/brain/graph', requireAuth, (req, res) => {
+  const scope = (req.query.scope || 'default').toString();
+  const topFiles = Math.min(Math.max(parseInt(req.query.topFiles, 10) || 300, 1), 3000);
+  const force = req.query.force === '1';
+  const graph = brainGraph.buildGraph({ scope, topFiles, force });
+  return res.json(graph);
+});
+
+/**
+ * POST /api/brain/query
+ * Body: { question: string }
+ * Returns { answer, citedNodeIds, candidates, tookMs, error? }.
+ */
+app.post('/api/brain/query', requireAuth, async (req, res) => {
+  const question = (req.body && req.body.question || '').toString().trim();
+  if (!question) return res.status(400).json({ error: 'question is required' });
+  if (question.length > 2000) return res.status(400).json({ error: 'question too long (max 2000 chars)' });
+  try {
+    const result = await brainQuery.answerQuestion(question);
+    return res.json(result);
+  } catch (e) {
+    return res.status(500).json({ error: e.message || 'query failed' });
+  }
+});
+
+// ──────────────────────────────────────────────────────────
+//  GROUPS
+// ──────────────────────────────────────────────────────────
+
+/**
  * GET /api/groups
  * Returns all workspace groups.
  */
@@ -1281,6 +1334,70 @@ app.delete('/api/sessions/:id', requireAuth, (req, res) => {
     return res.status(404).json({ error: 'Session not found.' });
   }
 
+  return res.json({ success: true });
+});
+
+// ─── Pinned Terminals ─────────────────────────────────────
+// Pins reference sessions by id. Each pinned session becomes a permanent
+// tab that auto-opens on boot. List results enrich the pin with the
+// linked session's name/command/workingDir so the UI can render without
+// a second round-trip.
+
+function enrichPinnedTerminal(store, pin) {
+  const session = store.getSession(pin.sessionId);
+  if (!session) return null;
+  return {
+    id: pin.id,
+    sessionId: pin.sessionId,
+    createdAt: pin.createdAt,
+    name: session.name || session.id,
+    command: session.command || 'claude',
+    workingDir: session.workingDir || '',
+    resumeSessionId: session.resumeSessionId || null,
+    bypassPermissions: !!session.bypassPermissions,
+    verbose: !!session.verbose,
+    model: session.model || null,
+    agentTeams: !!session.agentTeams,
+  };
+}
+
+app.get('/api/pinned-terminals', requireAuth, (req, res) => {
+  const store = getStore();
+  // Drop pins whose session is gone so the UI doesn't show orphans.
+  store.pruneOrphanPinnedTerminals();
+  const pins = store.getPinnedTerminals()
+    .map(p => enrichPinnedTerminal(store, p))
+    .filter(Boolean);
+  return res.json({ pinnedTerminals: pins });
+});
+
+app.post('/api/pinned-terminals', requireAuth, (req, res) => {
+  const { sessionId } = req.body || {};
+  if (!sessionId || typeof sessionId !== 'string') {
+    return res.status(400).json({ error: 'sessionId is required.' });
+  }
+  const store = getStore();
+  const session = store.getSession(sessionId);
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found.' });
+  }
+  const pin = store.addPinnedTerminal({ sessionId });
+  const enriched = enrichPinnedTerminal(store, pin);
+  return res.status(201).json({ pinnedTerminal: enriched });
+});
+
+app.delete('/api/pinned-terminals/:id', requireAuth, (req, res) => {
+  const store = getStore();
+  const removed = store.removePinnedTerminal(req.params.id);
+  if (!removed) return res.status(404).json({ error: 'Pinned terminal not found.' });
+  return res.json({ success: true });
+});
+
+// Unpin by sessionId — lets the UI toggle without tracking the pin id.
+app.delete('/api/pinned-terminals/by-session/:sessionId', requireAuth, (req, res) => {
+  const store = getStore();
+  const removed = store.removePinnedTerminalBySession(req.params.sessionId);
+  if (!removed) return res.status(404).json({ error: 'Session is not pinned.' });
   return res.json({ success: true });
 });
 
@@ -5406,6 +5523,9 @@ function attachStoreEvents() {
     'docs:updated',
     'template:created',
     'template:deleted',
+    'pinnedTerminal:created',
+    'pinnedTerminal:updated',
+    'pinnedTerminal:deleted',
   ];
 
   for (const eventName of events) {

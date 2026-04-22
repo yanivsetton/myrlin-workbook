@@ -38,6 +38,7 @@ const DEFAULT_STATE = {
   worktreeTasks: {},      // { taskId: { id, workspaceId, sessionId, featureId, branch, worktreePath, repoDir, description, baseBranch, status, createdAt, completedAt } }
   pushDevices: [],        // [{ token: string, platform: 'ios' | 'android', registeredAt: string }]
   pairedDevices: [],      // [{ deviceId, token, deviceName, platform, appVersion, pairedAt, lastSeenAt, expiresAt, pushToken, pushPreferences }]
+  pinnedTerminals: [],    // [{ id, sessionId, createdAt }] — sessions auto-opened as permanent tabs on app boot
   settings: {
     autoRecover: true,
     notificationLevel: 'all', // 'all' | 'errors' | 'none'
@@ -163,6 +164,7 @@ class Store extends EventEmitter {
         features: parsed.features || {},
         pushDevices: parsed.pushDevices || [],
         pairedDevices: parsed.pairedDevices || [],
+        pinnedTerminals: parsed.pinnedTerminals || [],
       };
     } catch (_) {
       return null;
@@ -452,7 +454,7 @@ class Store extends EventEmitter {
 
   // ─── Workspace CRUD ──────────────────────────────────────
 
-  createWorkspace({ name, description = '', color = 'cyan' }) {
+  createWorkspace({ name, description = '', color = 'cyan', icon = null }) {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const workspace = {
@@ -460,6 +462,7 @@ class Store extends EventEmitter {
       name,
       description,
       color,
+      icon,
       sessions: [],
       createdAt: now,
       lastActive: now,
@@ -577,8 +580,15 @@ class Store extends EventEmitter {
       ws.sessions = ws.sessions.filter(sid => sid !== id);
     }
     delete this._state.sessions[id];
+    // Drop any pinned-terminal record for this session so the UI's pinned
+    // tab disappears alongside the session.
+    const pinIdx = Array.isArray(this._state.pinnedTerminals)
+      ? this._state.pinnedTerminals.findIndex(p => p.sessionId === id)
+      : -1;
+    const removedPin = pinIdx !== -1 ? this._state.pinnedTerminals.splice(pinIdx, 1)[0] : null;
     this.save(); // Immediate save - deletion is critical
     this.emit('session:deleted', { id });
+    if (removedPin) this.emit('pinnedTerminal:deleted', { id: removedPin.id, sessionId: id });
     return true;
   }
 
@@ -1328,6 +1338,80 @@ class Store extends EventEmitter {
       this.emit('devices:cleaned', { removed });
     }
     return removed;
+  }
+
+  // ─── Pinned Terminals ────────────────────────────────────
+
+  getPinnedTerminals() {
+    if (!Array.isArray(this._state.pinnedTerminals)) {
+      this._state.pinnedTerminals = [];
+    }
+    return this._state.pinnedTerminals;
+  }
+
+  addPinnedTerminal({ sessionId }) {
+    if (!Array.isArray(this._state.pinnedTerminals)) {
+      this._state.pinnedTerminals = [];
+    }
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    // Dedupe: one pin per session. If already pinned, return the existing record.
+    const existing = this._state.pinnedTerminals.find(p => p.sessionId === sid);
+    if (existing) return existing;
+    const pin = {
+      id: `pin_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      sessionId: sid,
+      createdAt: new Date().toISOString(),
+    };
+    this._state.pinnedTerminals.push(pin);
+    this.save();
+    this.emit('pinnedTerminal:created', pin);
+    return pin;
+  }
+
+  removePinnedTerminal(id) {
+    if (!Array.isArray(this._state.pinnedTerminals)) return null;
+    const idx = this._state.pinnedTerminals.findIndex(p => p.id === id);
+    if (idx === -1) return null;
+    const removed = this._state.pinnedTerminals.splice(idx, 1)[0];
+    this.save();
+    this.emit('pinnedTerminal:deleted', { id });
+    return removed;
+  }
+
+  removePinnedTerminalBySession(sessionId) {
+    if (!Array.isArray(this._state.pinnedTerminals)) return null;
+    const idx = this._state.pinnedTerminals.findIndex(p => p.sessionId === sessionId);
+    if (idx === -1) return null;
+    const removed = this._state.pinnedTerminals.splice(idx, 1)[0];
+    this.save();
+    this.emit('pinnedTerminal:deleted', { id: removed.id, sessionId });
+    return removed;
+  }
+
+  /**
+   * Drop pins whose session no longer exists. Returns the list of removed pin IDs.
+   * Called from the server route on every list request to keep the UI in sync.
+   */
+  pruneOrphanPinnedTerminals() {
+    if (!Array.isArray(this._state.pinnedTerminals) || this._state.pinnedTerminals.length === 0) {
+      return [];
+    }
+    const removedIds = [];
+    const kept = [];
+    for (const pin of this._state.pinnedTerminals) {
+      if (pin.sessionId && this._state.sessions[pin.sessionId]) {
+        kept.push(pin);
+      } else {
+        removedIds.push(pin.id);
+      }
+    }
+    if (removedIds.length > 0) {
+      this._state.pinnedTerminals = kept;
+      this.save();
+      for (const id of removedIds) this.emit('pinnedTerminal:deleted', { id });
+    }
+    return removedIds;
   }
 
   // ─── Cleanup ─────────────────────────────────────────────

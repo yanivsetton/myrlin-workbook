@@ -108,7 +108,7 @@ class CWMApp {
       stats: { totalWorkspaces: 0, totalSessions: 0, runningSessions: 0, activeWorkspace: null },
       notifications: [],
       sidebarOpen: false,
-      projectsCollapsed: false,
+      projectsCollapsed: localStorage.getItem('cwm_projectsCollapsed') !== 'false',
       docs: null,
       docsRawMode: false,
       hiddenSessions: new Set(JSON.parse(localStorage.getItem('cwm_hiddenSessions') || '[]')),
@@ -459,6 +459,25 @@ class CWMApp {
       resourcesBody: document.getElementById('resources-body'),
       resourcesRefreshBtn: document.getElementById('resources-refresh-btn'),
 
+      // Brain
+      brainPanel: document.getElementById('brain-panel'),
+      brainCanvasWrap: document.getElementById('brain-canvas-wrap'),
+      brainLoading: document.getElementById('brain-loading'),
+      brainInspector: document.getElementById('brain-inspector'),
+      brainMeta: document.getElementById('brain-meta'),
+      brainStatObs: document.getElementById('brain-stat-obs'),
+      brainStatSumm: document.getElementById('brain-stat-summ'),
+      brainStatSdk: document.getElementById('brain-stat-sdk'),
+      brainStatPrompts: document.getElementById('brain-stat-prompts'),
+      brainCountProject: document.getElementById('brain-count-project'),
+      brainCountSession: document.getElementById('brain-count-session'),
+      brainCountFile: document.getElementById('brain-count-file'),
+      brainRefreshBtn: document.getElementById('brain-refresh-btn'),
+      brainChatForm: document.getElementById('brain-chat-form'),
+      brainChatInput: document.getElementById('brain-chat-input'),
+      brainChatOutput: document.getElementById('brain-chat-output'),
+      brainChatSubmit: document.getElementById('brain-chat-submit'),
+
       // Subagent tracking
       detailSubagents: document.getElementById('detail-subagents'),
       detailSubagentCount: document.getElementById('detail-subagent-count'),
@@ -588,6 +607,14 @@ class CWMApp {
     // Projects toggle
     if (this.els.projectsToggle) {
       this.els.projectsToggle.addEventListener('click', () => this.toggleProjectsPanel());
+      // Apply persisted collapsed state on boot (default collapsed)
+      if (this.els.projectsList) {
+        this.els.projectsList.hidden = this.state.projectsCollapsed;
+      }
+      const initSvg = this.els.projectsToggle.querySelector('svg');
+      if (initSvg && this.state.projectsCollapsed) {
+        initSvg.style.transform = 'rotate(-90deg)';
+      }
     }
 
     // Projects search/filter
@@ -785,6 +812,22 @@ class CWMApp {
     // Resources refresh
     if (this.els.resourcesRefreshBtn) {
       this.els.resourcesRefreshBtn.addEventListener('click', () => this.refreshResources());
+    }
+
+    // Brain refresh
+    if (this.els.brainRefreshBtn) {
+      this.els.brainRefreshBtn.addEventListener('click', () => this.loadBrainGraph({ force: true }));
+    }
+    // Brain filter checkboxes
+    document.querySelectorAll('.brain-filter input[type="checkbox"]').forEach(cb => {
+      cb.addEventListener('change', () => this.applyBrainFilters());
+    });
+    // Brain chat form
+    if (this.els.brainChatForm) {
+      this.els.brainChatForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        this.askBrain(this.els.brainChatInput.value);
+      });
     }
 
     // Conflict Center
@@ -1369,11 +1412,17 @@ class CWMApp {
       const newTaskBtn = e.target.closest('.ws-new-task-btn');
       if (newTaskBtn) { e.stopPropagation(); this.openNewTaskDialog(newTaskBtn.dataset.wsId); return; }
 
-      const renameBtn = e.target.closest('.ws-rename-btn');
-      if (renameBtn) { e.stopPropagation(); this.renameWorkspace(renameBtn.dataset.id); return; }
-
-      const deleteBtn = e.target.closest('.ws-delete-btn');
-      if (deleteBtn) { e.stopPropagation(); this.deleteWorkspace(deleteBtn.dataset.id); return; }
+      const moreBtn = e.target.closest('.ws-more-btn');
+      if (moreBtn) {
+        e.stopPropagation();
+        const wsId = moreBtn.dataset.id;
+        const rect = moreBtn.getBoundingClientRect();
+        this._renderContextItems('Workspace', [
+          { icon: '✏️', label: 'Rename', action: () => this.renameWorkspace(wsId) },
+          { icon: '🗑️', label: 'Delete', danger: true, action: () => this.deleteWorkspace(wsId) },
+        ], rect.right, rect.bottom);
+        return;
+      }
 
       const wsSessionItem = e.target.closest('.ws-session-item');
       if (wsSessionItem) {
@@ -1879,12 +1928,12 @@ class CWMApp {
      API HELPER
      ═══════════════════════════════════════════════════════════ */
 
-  async api(method, path, body) {
+  async api(method, path, body, reqOpts = {}) {
     const headers = { 'Content-Type': 'application/json' };
     if (this.state.token) {
       headers['Authorization'] = `Bearer ${this.state.token}`;
     }
-    const opts = { method, headers };
+    const opts = { method, headers, silent: !!reqOpts.silent };
     if (body && method !== 'GET') {
       opts.body = JSON.stringify(body);
     }
@@ -1902,14 +1951,18 @@ class CWMApp {
 
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || `Request failed (${res.status})`);
+        const err = new Error(errBody.error || `Request failed (${res.status})`);
+        err.status = res.status;
+        throw err;
       }
 
       // Handle 204 No Content
       if (res.status === 204) return {};
       return await res.json();
     } catch (err) {
-      if (err.message !== 'Unauthorized') {
+      // Suppress logging for opts.silent callers (used for polled endpoints
+      // that may 404 while the server is restarting with new routes).
+      if (err.message !== 'Unauthorized' && !opts.silent) {
         console.error(`API ${method} ${path}:`, err);
       }
       throw err;
@@ -2193,6 +2246,7 @@ class CWMApp {
         { key: 'name', label: 'Name', placeholder: 'my-project', required: true },
         { key: 'description', label: 'Description', placeholder: 'What is this project for?', type: 'textarea' },
         { key: 'color', label: 'Color', type: 'color' },
+        { key: 'icon', label: 'Icon', type: 'icon' },
       ],
       confirmText: 'Create',
       confirmClass: 'btn-primary',
@@ -2220,6 +2274,7 @@ class CWMApp {
         { key: 'name', label: 'Name', value: ws.name, required: true },
         { key: 'description', label: 'Description', value: ws.description || '', type: 'textarea' },
         { key: 'color', label: 'Color', type: 'color', value: ws.color },
+        { key: 'icon', label: 'Icon', type: 'icon', value: ws.icon || '' },
       ],
       confirmText: 'Save',
       confirmClass: 'btn-primary',
@@ -2961,6 +3016,16 @@ class CWMApp {
 
     items.push({ type: 'sep' });
 
+    // Pin / Unpin as permanent tab
+    const isPinned = this._pinnedSessionIds && this._pinnedSessionIds.has(sessionId);
+    if (isPinned) {
+      items.push({ label: 'Unpin Terminal', icon: '📌', action: () => this.unpinSessionAsTab(sessionId) });
+    } else {
+      items.push({ label: 'Pin Terminal', icon: '📌', action: () => this.pinSessionAsTab(sessionId) });
+    }
+
+    items.push({ type: 'sep' });
+
     const isSessionHidden = this.state.hiddenSessions.has(sessionId);
     if (isSessionHidden) {
       items.push({ label: 'Unhide', icon: '&#128065;', action: () => this.unhideSession(sessionId) });
@@ -2972,6 +3037,26 @@ class CWMApp {
     items.push({ label: 'Remove from Project', icon: '&#10005;', danger: true, action: () => this.removeSessionFromWorkspace(sessionId) });
 
     return items;
+  }
+
+  /** Pin a session so it appears as a permanent tab on every app start. */
+  async pinSessionAsTab(sessionId) {
+    try {
+      await this.api('POST', '/api/pinned-terminals', { sessionId });
+      this.showToast('Session pinned', 'success');
+    } catch (err) {
+      this.showToast(err.message || 'Failed to pin session', 'error');
+    }
+  }
+
+  /** Remove a session's pinned-tab entry. */
+  async unpinSessionAsTab(sessionId) {
+    try {
+      await this.api('DELETE', `/api/pinned-terminals/by-session/${encodeURIComponent(sessionId)}`);
+      this.showToast('Session unpinned', 'info');
+    } catch (err) {
+      this.showToast(err.message || 'Failed to unpin session', 'error');
+    }
   }
 
   showContextMenu(sessionId, x, y) {
@@ -3608,6 +3693,7 @@ class CWMApp {
       { key: 'paneColorHighlights', label: 'Pane Color Highlights', description: 'Color-coded left border on terminal pane headers, with matching pips in sidebar', category: 'Terminal' },
       { key: 'activityIndicators', label: 'Activity Indicators', description: 'Show real-time activity labels (Reading, Writing, etc.) on pane headers', category: 'Terminal' },
       { key: 'autoOpenTerminal', label: 'Auto-open Terminal on Start', description: 'Automatically open a terminal when starting a session', category: 'Terminal' },
+      { key: 'pinnedTerminals', label: 'Pinned Terminals', description: 'Sessions that appear as permanent tabs on every app start. Right-click a session in the sidebar to pin it. Unpin below or by clicking × on the pinned tab.', category: 'Terminal', type: 'pinned-terminals' },
       { key: 'completionNotifications', label: 'Completion Notifications', description: 'Sound and toast when a background terminal finishes', category: 'Notifications' },
       { key: 'sessionCountInHeader', label: 'Session Count in Header', description: 'Show running/total session stats in the header bar', category: 'Interface' },
       { key: 'confirmBeforeClose', label: 'Confirm Before Close', description: 'Ask for confirmation before closing terminal panes', category: 'Interface' },
@@ -3615,12 +3701,12 @@ class CWMApp {
       { key: 'autoTrustDialogs', label: 'Auto-accept Trust Dialogs', description: 'Automatically accept safe trust/permission prompts in terminals. Dangerous prompts (delete, credentials) are never auto-accepted.', category: 'Automation' },
       { key: 'enableWorktreeTasks', label: 'Worktree Tasks', description: 'Enable automated worktree task creation and review workflow', category: 'Advanced' },
       { key: 'enableTd', label: 'td Task Management', description: 'Show td issue tracking integration (github.com/marcus/td). When disabled, hides all td UI including the docs panel section and sidebar toggle.', category: 'Advanced' },
-      { key: 'tdBinary', label: 'td Binary Path', description: 'Optional. td is an alternative task management system (github.com/marcus/td) — Myrlin works fine without it. If installed, set the absolute path to the binary here, or leave blank to use the TD_BINARY environment variable or "td" from PATH. Example: /home/user/go/bin/td', category: 'Advanced', type: 'server-text', placeholder: 'e.g. /home/user/go/bin/td', apiEndpoint: '/api/td/binary', apiField: 'binary' },
+      { key: 'tdBinary', label: 'td Binary Path', description: 'Optional. td is an alternative task management system (github.com/marcus/td) — Genly works fine without it. If installed, set the absolute path to the binary here, or leave blank to use the TD_BINARY environment variable or "td" from PATH. Example: /home/user/go/bin/td', category: 'Advanced', type: 'server-text', placeholder: 'e.g. /home/user/go/bin/td', apiEndpoint: '/api/td/binary', apiField: 'binary' },
       { key: 'maxConcurrentTasks', label: 'Max Concurrent Tasks', description: 'Maximum number of worktree tasks that can run simultaneously (1-8)', category: 'Advanced', type: 'number', min: 1, max: 8 },
       { key: 'defaultModelPlanning', label: 'Default Model (Planning)', description: 'Auto-assign when tasks enter Planning. Haiku is fast/cheap for exploration. Only applies to tasks without a model set.', category: 'Advanced', type: 'select', options: [{ value: '', label: 'None' }, { value: 'haiku', label: 'Haiku (fast, cheap)' }, { value: 'sonnet', label: 'Sonnet (balanced)' }, { value: 'opus', label: 'Opus (thorough)' }, { value: 'sonnet[1m]', label: 'Sonnet 1M' }, { value: 'opusplan', label: 'OpusPlan' }] },
       { key: 'defaultModelRunning', label: 'Default Model (Running)', description: 'Auto-assign when tasks enter Running. Sonnet balances speed and quality for implementation. Only applies to tasks without a model set.', category: 'Advanced', type: 'select', options: [{ value: '', label: 'None' }, { value: 'haiku', label: 'Haiku (fast, cheap)' }, { value: 'sonnet', label: 'Sonnet (balanced)' }, { value: 'opus', label: 'Opus (thorough)' }, { value: 'sonnet[1m]', label: 'Sonnet 1M' }, { value: 'opusplan', label: 'OpusPlan' }] },
       { key: 'anthropicApiKey', label: 'Anthropic API Key', description: 'Required for AI-powered session finder. Uses Claude Haiku for fast, low-cost semantic search across your projects and sessions. Get a key at console.anthropic.com.', category: 'AI', type: 'server-text', placeholder: 'sk-ant-...', apiEndpoint: '/api/keys/anthropic', apiField: 'key' },
-      { key: 'cfNamedTunnel', label: 'Cloudflare Named Tunnel', description: 'Expose Myrlin on the internet via your own domain. Go to one.dash.cloudflare.com → Networks → Tunnels → Create a tunnel, then copy the token from the install command (the long eyJ… string).', category: 'Remote Access', type: 'tunnel' },
+      { key: 'cfNamedTunnel', label: 'Cloudflare Named Tunnel', description: 'Expose Genly on the internet via your own domain. Go to one.dash.cloudflare.com → Networks → Tunnels → Create a tunnel, then copy the token from the install command (the long eyJ… string).', category: 'Remote Access', type: 'tunnel' },
     ];
   }
 
@@ -4182,6 +4268,17 @@ class CWMApp {
                 <span class="settings-server-text-status" id="server-text-status-${item.key}" style="font-size:11px;opacity:0.6;"></span>
               </div>
             </div>`;
+        } else if (item.type === 'pinned-terminals') {
+          html += `
+            <div class="settings-row" data-setting-key="${item.key}" style="flex-direction:column;align-items:stretch;gap:10px;padding:10px 0;">
+              <div class="settings-row-info">
+                <div class="settings-row-label">${this.escapeHtml(item.label)}</div>
+                <div class="settings-row-desc">${this.escapeHtml(item.description)}</div>
+              </div>
+              <div id="pinned-terminals-list" style="display:flex;flex-direction:column;gap:6px;">
+                <div style="font-size:11px;opacity:0.5;">Loading…</div>
+              </div>
+            </div>`;
         } else if (item.type === 'tunnel') {
           html += `
             <div class="settings-row" data-setting-key="${item.key}" style="flex-direction:column;align-items:flex-start;gap:8px;padding:10px 0;">
@@ -4456,6 +4553,44 @@ class CWMApp {
         if (statusEl) { statusEl.textContent = 'could not load'; }
       }
     });
+
+    // ── Pinned Terminals controls ──────────────────────────
+    const ptList = document.getElementById('pinned-terminals-list');
+    if (ptList) {
+      const renderPinList = (pins) => {
+        if (!pins || pins.length === 0) {
+          ptList.innerHTML = `<div style="font-size:11px;opacity:0.5;">No pinned terminals. Right-click a session in the sidebar and choose <b>Pin Terminal</b> to add one.</div>`;
+          return;
+        }
+        ptList.innerHTML = pins.map(p => `
+          <div class="pinned-terminal-row" data-pin-id="${this.escapeHtml(p.id)}" data-session-id="${this.escapeHtml(p.sessionId)}" style="display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--surface0);border-radius:6px;">
+            <span style="font-size:13px;flex-shrink:0;">📌</span>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(p.name)}</div>
+              <div style="font-size:11px;opacity:0.6;font-family:var(--font-mono,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(p.command || 'claude')}${p.workingDir ? '  ·  ' + this.escapeHtml(p.workingDir) : ''}</div>
+            </div>
+            <button class="btn btn-ghost btn-sm pinned-terminal-remove" data-session-id="${this.escapeHtml(p.sessionId)}" title="Unpin" style="font-size:11px;flex-shrink:0;">Remove</button>
+          </div>
+        `).join('');
+        ptList.querySelectorAll('.pinned-terminal-remove').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const sessionId = btn.dataset.sessionId;
+            btn.disabled = true;
+            try {
+              await this.api('DELETE', `/api/pinned-terminals/by-session/${encodeURIComponent(sessionId)}`);
+              this.showToast('Session unpinned', 'info');
+            } catch (err) {
+              this.showToast(err.message || 'Failed to unpin', 'error');
+              btn.disabled = false;
+            }
+          });
+        });
+      };
+
+      this.api('GET', '/api/pinned-terminals')
+        .then(resp => renderPinList((resp && resp.pinnedTerminals) || []))
+        .catch(() => { ptList.innerHTML = `<div style="font-size:11px;color:var(--red);">Failed to load.</div>`; });
+    }
   }
 
   /** Filter settings from search input */
@@ -7265,14 +7400,15 @@ class CWMApp {
       this._resourcesInterval = null;
     }
 
-    // Toggle terminal grid vs session panels vs docs vs resources vs costs vs tasks
+    // Toggle terminal grid vs session panels vs docs vs resources vs costs vs tasks vs brain
     const isTerminal = mode === 'terminal';
     const isDocs = mode === 'docs';
     const isResources = mode === 'resources';
     const isCosts = mode === 'costs';
     const isTasks = mode === 'tasks';
-    this.els.sessionListPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks;
-    this.els.detailPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks || !this.state.selectedSession;
+    const isBrain = mode === 'brain';
+    this.els.sessionListPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks || isBrain;
+    this.els.detailPanel.hidden = isTerminal || isDocs || isResources || isCosts || isTasks || isBrain || !this.state.selectedSession;
     if (this.els.terminalGrid) {
       this.els.terminalGrid.hidden = !isTerminal;
     }
@@ -7300,6 +7436,13 @@ class CWMApp {
     }
     if (this.els.tasksPanel) {
       this.els.tasksPanel.hidden = !isTasks;
+    }
+    if (this.els.brainPanel) {
+      this.els.brainPanel.hidden = !isBrain;
+    }
+
+    if (isBrain) {
+      this.loadBrainGraph();
     }
 
     if (isTasks) {
@@ -7884,6 +8027,53 @@ class CWMApp {
             </div>`;
           return;
         }
+        if (f.type === 'icon') {
+          // Merge Lucide icons (bare name) and Material icons (mi/ prefix)
+          const lucideIcons = window.__lucideIcons || {};
+          const lucideCats  = window.__lucideIconCategories || {};
+          const materialIcons = window.__materialIcons || {};
+          const materialCats  = window.__materialIconCategories || {};
+
+          const selectedIcon = f.value || '';
+          let gridHtml = `<div class="icon-swatch icon-swatch-none${!selectedIcon ? ' selected' : ''}" data-icon="" title="No icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4" stroke-dasharray="3 2"/></svg>
+          </div>`;
+
+          // Lucide section
+          if (Object.keys(lucideCats).length > 0) {
+            gridHtml += `<span class="icon-picker-set-sep" data-set="lucide">Lucide</span>`;
+            for (const [cat, names] of Object.entries(lucideCats)) {
+              gridHtml += `<span class="icon-picker-cat-sep" data-cat="${this.escapeHtml(cat)}">${this.escapeHtml(cat)}</span>`;
+              for (const name of names) {
+                if (!lucideIcons[name]) continue;
+                gridHtml += `<div class="icon-swatch${selectedIcon === name ? ' selected' : ''}" data-icon="${this.escapeHtml(name)}" title="${this.escapeHtml(name)}">${lucideIcons[name]}</div>`;
+              }
+            }
+          }
+
+          // Material section
+          if (Object.keys(materialCats).length > 0) {
+            gridHtml += `<span class="icon-picker-set-sep" data-set="material">Material</span>`;
+            for (const [cat, names] of Object.entries(materialCats)) {
+              gridHtml += `<span class="icon-picker-cat-sep" data-cat="${this.escapeHtml('Material — ' + cat)}">${this.escapeHtml(cat)}</span>`;
+              for (const name of names) {
+                if (!materialIcons[name]) continue;
+                const storedName = 'mi/' + name;
+                gridHtml += `<div class="icon-swatch${selectedIcon === storedName ? ' selected' : ''}" data-icon="${this.escapeHtml(storedName)}" title="${this.escapeHtml(name)}">${materialIcons[name]}</div>`;
+              }
+            }
+          }
+
+          bodyHtml += `
+            <div class="input-group">
+              <label class="input-label">${f.label} <span class="field-optional">optional</span></label>
+              <div class="icon-picker" id="modal-field-${f.key}">
+                <input type="text" class="input icon-picker-search" placeholder="Search icons..." autocomplete="off" spellcheck="false">
+                <div class="icon-picker-grid">${gridHtml}</div>
+              </div>
+            </div>`;
+          return;
+        }
         if (f.type === 'checkbox') {
           const checked = f.value ? 'checked' : '';
           bodyHtml += `
@@ -7939,6 +8129,44 @@ class CWMApp {
         });
       });
 
+      // Icon picker behavior
+      const iconPickers = this.els.modalBody.querySelectorAll('.icon-picker');
+      iconPickers.forEach(picker => {
+        const grid = picker.querySelector('.icon-picker-grid');
+        const search = picker.querySelector('.icon-picker-search');
+        // Selection
+        grid.addEventListener('click', (e) => {
+          const swatch = e.target.closest('.icon-swatch');
+          if (!swatch) return;
+          grid.querySelectorAll('.icon-swatch').forEach(s => s.classList.remove('selected'));
+          swatch.classList.add('selected');
+        });
+        // Search filter
+        if (search) {
+          search.addEventListener('input', () => {
+            const q = search.value.toLowerCase().trim();
+            grid.querySelectorAll('.icon-swatch').forEach(swatch => {
+              if (!swatch.dataset.icon) return; // "none" always visible
+              // Match against stored name (mi/folder → "folder" for search)
+              const searchable = swatch.dataset.icon.replace(/^mi\//, '').replace(/_/g, ' ');
+              swatch.hidden = !!q && !searchable.includes(q);
+            });
+            // Hide category separators when their section is empty
+            grid.querySelectorAll('.icon-picker-cat-sep, .icon-picker-set-sep').forEach(sep => {
+              if (!q) { sep.hidden = false; return; }
+              let next = sep.nextElementSibling;
+              let hasVisible = false;
+              while (next && !next.classList.contains('icon-picker-cat-sep') && !next.classList.contains('icon-picker-set-sep')) {
+                if (!next.hidden) { hasVisible = true; break; }
+                next = next.nextElementSibling;
+              }
+              sep.hidden = !hasVisible;
+            });
+          });
+          search.addEventListener('keydown', e => e.stopPropagation());
+        }
+      });
+
       // Re-enable confirm button (may have been disabled by previous modal interaction)
       this.els.modalConfirmBtn.disabled = false;
 
@@ -7951,6 +8179,9 @@ class CWMApp {
           if (f.type === 'color') {
             const selected = this.els.modalBody.querySelector(`#modal-field-${f.key} .color-swatch.selected`);
             result[f.key] = selected ? selected.dataset.color : 'mauve';
+          } else if (f.type === 'icon') {
+            const selected = this.els.modalBody.querySelector(`#modal-field-${f.key} .icon-swatch.selected`);
+            result[f.key] = (selected && selected.dataset.icon) ? selected.dataset.icon : null;
           } else if (f.type === 'checkbox') {
             const el = document.getElementById(`modal-field-${f.key}`);
             if (el) result[f.key] = el.checked;
@@ -8380,6 +8611,14 @@ class CWMApp {
       case 'session:updated':
         this._throttledLoadSessions();
         this._throttledLoadStats();
+        // Keep pinned tab names in sync when the underlying session is
+        // renamed / reconfigured, and drop pinned tabs whose session was
+        // deleted (the server prunes these on next read anyway).
+        if (data.type === 'session:updated' || data.type === 'session:deleted') {
+          this._reconcilePinnedTabs()
+            .then(() => this.renderTerminalGroupTabs())
+            .catch(() => {});
+        }
         break;
       case 'workspace:created':
       case 'workspace:deleted':
@@ -8403,6 +8642,20 @@ class CWMApp {
       case 'tunnel:opened':
       case 'tunnel:closed':
         if (this.state.viewMode === 'resources') this.fetchResources();
+        break;
+      case 'pinnedTerminal:created':
+      case 'pinnedTerminal:updated':
+      case 'pinnedTerminal:deleted':
+        this._reconcilePinnedTabs()
+          .then(() => {
+            this.renderTerminalGroupTabs();
+            // If a settings panel is open, re-render so the pin list reflects the change
+            if (this.els && this.els.settingsOverlay && !this.els.settingsOverlay.hidden) {
+              const search = this.els.settingsSearchInput ? this.els.settingsSearchInput.value : '';
+              this.renderSettingsBody(search.toLowerCase());
+            }
+          })
+          .catch(e => console.error('[pinned-terminals] SSE reconcile:', e));
         break;
       case 'namedTunnel:status': {
         // Update status display if the settings panel is currently open
@@ -8547,12 +8800,13 @@ class CWMApp {
           : '';
 
         // Build meta row (badges + size + time) — only if there's something to show
-        const metaParts = [badges, sizeStr ? `<span class="ws-session-size">${sizeStr}</span>` : '', timeStr ? `<span class="ws-session-time">${timeStr}</span>` : ''].filter(Boolean).join('');
+        const metaParts = [badges, sizeStr ? `<span class="ws-session-size">${sizeStr}</span>` : ''].filter(Boolean).join('');
         const metaRow = metaParts ? `<div class="ws-session-meta-row">${metaParts}</div>` : '';
+        const timeEl = timeStr ? `<span class="ws-session-time">${timeStr}</span>` : '';
 
         return `<div class="ws-session-item${isHidden ? ' ws-session-hidden' : ''}" data-session-id="${s.id}" draggable="true" title="${this.escapeHtml(s.workingDir || '')}">
           <span class="ws-session-dot${tristateAttr}" style="background: ${statusDot}"></span>${pip}
-          <span class="ws-session-name">${this.escapeHtml(name)}</span>
+          <span class="ws-session-name">${this.escapeHtml(name)}</span>${timeEl}
           ${metaRow}
         </div>`;
       };
@@ -8595,25 +8849,24 @@ class CWMApp {
 
       return `
         <div class="workspace-accordion${isWsHidden ? ' hidden-item' : ''}" data-id="${ws.id}">
-          <div class="workspace-item${isActive ? ' active' : ''}" data-id="${ws.id}" draggable="true">
+          <div class="workspace-item${isActive ? ' active' : ''}" data-id="${ws.id}" draggable="true" style="--ws-color: ${color}">
             <span class="ws-chevron${showBody ? ' open' : ''}">&#9654;</span>
-            <div class="workspace-color-dot" style="background: ${color}"></div>
+            ${(() => {
+              const iconSvg = ws.icon
+                ? (ws.icon.startsWith('mi/')
+                    ? window.__materialIcons?.[ws.icon.slice(3)]
+                    : window.__lucideIcons?.[ws.icon])
+                : null;
+              return iconSvg
+                ? `<span class="workspace-icon" style="color: ${color}">${iconSvg}</span>`
+                : `<div class="workspace-color-dot" style="background: ${color}"></div>`;
+            })()}
             <div class="workspace-info">
-              <div class="workspace-name">${this.escapeHtml(ws.name)}</div>
-              <div class="workspace-session-count">${sessionCount} session${sessionCount !== 1 ? 's' : ''}</div>
+              <div class="workspace-name">${this.escapeHtml(ws.name)}<span class="ws-count-badge">${sessionCount}</span></div>
             </div>
             <div class="workspace-actions">
               ${this.state.settings.enableWorktreeTasks ? `<button class="btn btn-ghost btn-icon btn-sm ws-new-task-btn" data-ws-id="${ws.id}" title="New Task">+</button>` : ''}
-              <button class="btn btn-ghost btn-icon btn-sm ws-rename-btn" data-id="${ws.id}" title="Edit">
-                <svg width="12" height="12" viewBox="0 0 14 14" fill="none">
-                  <path d="M8.5 2.5l3 3M2 9.5V12h2.5L11 5.5l-3-3L2 9.5z" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </button>
-              <button class="btn btn-ghost btn-icon btn-sm btn-danger-hover ws-delete-btn" data-id="${ws.id}" title="Delete">
-                <svg width="12" height="12" viewBox="0 0 14 14" fill="none">
-                  <path d="M2.5 4h9M5 4V2.5h4V4M3.5 4v7.5a1 1 0 001 1h5a1 1 0 001-1V4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </button>
+              <button class="btn btn-ghost btn-icon btn-sm ws-more-btn" data-id="${ws.id}" title="More actions">&#8230;</button>
             </div>
           </div>
           <div class="workspace-accordion-body"${showBody ? '' : ' hidden'}>
@@ -9423,6 +9676,7 @@ class CWMApp {
 
   toggleProjectsPanel() {
     this.state.projectsCollapsed = !this.state.projectsCollapsed;
+    localStorage.setItem('cwm_projectsCollapsed', String(this.state.projectsCollapsed));
     const list = this.els.projectsList;
     if (list) {
       list.hidden = this.state.projectsCollapsed;
@@ -12554,6 +12808,18 @@ class CWMApp {
       this._tabFolders = [];
       this._activeGroupId = 'tg_default';
     }
+
+    // Strip any stale pinned tab groups from disk; they are reconciled
+    // from /api/pinned-terminals and live only in memory.
+    this._tabGroups = this._tabGroups.filter(g => !g.id || !g.id.startsWith('tg_pin_'));
+    if (this._tabGroups.length === 0) {
+      this._tabGroups = [{ id: 'tg_default', name: 'Main', panes: [] }];
+      this._activeGroupId = 'tg_default';
+    }
+
+    // Reconcile pinned-terminal tab groups from server config (non-fatal on error).
+    await this._reconcilePinnedTabs().catch(e => console.error('[pinned-terminals] reconcile:', e));
+
     this.renderTerminalGroupTabs();
 
     // Restore panes for the active group on initial load
@@ -12589,11 +12855,16 @@ class CWMApp {
       const tp = this.terminalPanes.find((_, i) => p.slot === i);
       return tp !== null;
     });
-    return `<button class="terminal-group-tab${isActive ? ' active' : ''}" data-group-id="${g.id}">
+    const isPinned = !!(g._pinned || (g.id && g.id.startsWith('tg_pin_')));
+    const pinIcon = isPinned
+      ? `<span class="terminal-group-tab-pin" title="Pinned terminal" aria-label="Pinned">📌</span>`
+      : '';
+    const closeTitle = isPinned ? 'Unpin terminal' : 'Close tab';
+    return `<button class="terminal-group-tab${isActive ? ' active' : ''}${isPinned ? ' pinned' : ''}" data-group-id="${g.id}">
       <span class="terminal-group-tab-dot${hasActive ? '' : ' inactive'}"></span>
-      <span class="terminal-group-tab-name">${this.escapeHtml(g.name)}</span>
+      ${pinIcon}<span class="terminal-group-tab-name">${this.escapeHtml(g.name)}</span>
       ${paneCount > 0 ? `<span class="terminal-group-tab-count">${paneCount}</span>` : ''}
-      <span class="terminal-group-tab-close" data-group-id="${g.id}" title="Close tab">&times;</span>
+      <span class="terminal-group-tab-close" data-group-id="${g.id}" title="${closeTitle}">&times;</span>
     </button>`;
   }
 
@@ -12880,9 +13151,42 @@ class CWMApp {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation(); // Don't switch to the tab
         const groupId = btn.dataset.groupId;
+        const group = this._tabGroups.find(g => g.id === groupId);
+        if (group && (group._pinned || (group.id && group.id.startsWith('tg_pin_')))) {
+          await this._unpinFromTab(group);
+          return;
+        }
         await this.closeTabGroupWithConfirmation(groupId);
       });
     });
+  }
+
+  /**
+   * Confirm and remove a pinned terminal from the saved configuration.
+   * The server emits pinnedTerminal:deleted, which triggers reconcile + re-render.
+   */
+  async _unpinFromTab(group) {
+    const sessionId = group._pinSessionId;
+    const pinId = group._pinId || (group.id || '').replace(/^tg_pin_/, '');
+    if (!sessionId && !pinId) return;
+    const choice = await this.showChoiceModal({
+      title: 'Unpin terminal',
+      message: `Remove "${group.name}" from pinned terminals? The session stays — it just won't auto-open as a tab anymore.`,
+      actions: [
+        { label: 'Cancel', value: 'cancel', class: 'btn-secondary' },
+        { label: 'Unpin', value: 'unpin', class: 'btn-danger' },
+      ],
+    }).catch(() => 'cancel');
+    if (choice !== 'unpin') return;
+    try {
+      if (sessionId) {
+        await this.api('DELETE', `/api/pinned-terminals/by-session/${encodeURIComponent(sessionId)}`);
+      } else {
+        await this.api('DELETE', `/api/pinned-terminals/${encodeURIComponent(pinId)}`);
+      }
+    } catch (err) {
+      this.showToast(err.message || 'Failed to unpin terminal', 'error');
+    }
   }
 
   switchTerminalGroup(groupId) {
@@ -13527,13 +13831,92 @@ class CWMApp {
     this._layoutSaveTimer = setTimeout(async () => {
       this.saveCurrentGroupPanes();
       try {
+        // Pinned tab groups are reconciled from /api/pinned-terminals on
+        // every boot — never persist them to layout, or rename/removal
+        // wouldn't take effect.
+        const persistedTabGroups = this._tabGroups.filter(g => !g.id || !g.id.startsWith('tg_pin_'));
+        const persistedActiveGroupId = (this._activeGroupId && this._activeGroupId.startsWith('tg_pin_'))
+          ? (persistedTabGroups[0] && persistedTabGroups[0].id) || null
+          : this._activeGroupId;
         await this.api('PUT', '/api/layout', {
-          tabGroups: this._tabGroups,
+          tabGroups: persistedTabGroups,
           tabFolders: this._tabFolders,
-          activeGroupId: this._activeGroupId,
+          activeGroupId: persistedActiveGroupId,
         });
       } catch (_) {}
     }, 500);
+  }
+
+  /**
+   * Reconcile pinned-terminal tab groups against /api/pinned-terminals.
+   * Each pin references a real session; the tab wraps that session with
+   * its full spawn options so the pinned terminal resumes exactly like
+   * opening the session from the sidebar. Pinned tab groups are never
+   * persisted to layout — they are rebuilt from pin config on every boot.
+   */
+  async _reconcilePinnedTabs() {
+    let pins;
+    try {
+      const resp = await this.api('GET', '/api/pinned-terminals', null, { silent: true });
+      pins = (resp && resp.pinnedTerminals) || [];
+    } catch (_) {
+      return;
+    }
+
+    // Expose pinned-status so the session context menu can toggle its label.
+    this._pinnedSessionIds = new Set(pins.map(p => p.sessionId));
+
+    const wantedIds = new Set();
+    for (const pin of pins) {
+      const groupId = `tg_pin_${pin.id}`;
+      wantedIds.add(groupId);
+      const spawnOpts = {};
+      if (pin.resumeSessionId) spawnOpts.resumeSessionId = pin.resumeSessionId;
+      if (pin.workingDir) spawnOpts.cwd = pin.workingDir;
+      if (pin.command) spawnOpts.command = pin.command;
+      if (pin.bypassPermissions) spawnOpts.bypassPermissions = true;
+      if (pin.verbose) spawnOpts.verbose = true;
+      if (pin.model) spawnOpts.model = pin.model;
+      if (pin.agentTeams) spawnOpts.agentTeams = true;
+
+      const paneSpec = { slot: 0, sessionId: pin.sessionId, sessionName: pin.name, spawnOpts };
+      const existing = this._tabGroups.find(g => g.id === groupId);
+      if (existing) {
+        existing.name = pin.name;
+        existing._pinned = true;
+        existing._pinId = pin.id;
+        existing._pinSessionId = pin.sessionId;
+        existing.panes = [paneSpec];
+      } else {
+        this._tabGroups.push({
+          id: groupId,
+          name: pin.name,
+          panes: [paneSpec],
+          _pinned: true,
+          _pinId: pin.id,
+          _pinSessionId: pin.sessionId,
+        });
+      }
+    }
+
+    // Remove pinned tab groups whose pin no longer exists. Dispose any
+    // live PTYs first so we don't leak WebSocket connections.
+    const stale = this._tabGroups.filter(g => g.id && g.id.startsWith('tg_pin_') && !wantedIds.has(g.id));
+    for (const g of stale) {
+      this._disposeGroupCache(g.id);
+      if (g.id === this._activeGroupId) {
+        for (let i = 0; i < CWMApp.MAX_PANES; i++) {
+          if (this.terminalPanes[i]) {
+            this.terminalPanes[i].dispose();
+            this.terminalPanes[i] = null;
+          }
+        }
+      }
+    }
+    this._tabGroups = this._tabGroups.filter(g => !stale.includes(g));
+    if (stale.some(g => g.id === this._activeGroupId)) {
+      this._activeGroupId = (this._tabGroups[0] && this._tabGroups[0].id) || null;
+    }
   }
 
 
@@ -14155,6 +14538,494 @@ class CWMApp {
           tooltip.classList.remove('visible');
         });
       });
+    }
+  }
+
+
+  /* ═══════════════════════════════════════════════════════════
+     BRAIN — claude-mem knowledge graph
+     ═══════════════════════════════════════════════════════════ */
+
+  /**
+   * Fetch stats + graph once per tab visit (cached server-side for 60s).
+   * Pass { force: true } to bypass the server cache.
+   */
+  async loadBrainGraph({ force = false } = {}) {
+    if (this._brainLoading) return;
+    this._brainLoading = true;
+    try {
+      if (this.els.brainLoading) this.els.brainLoading.classList.remove('hidden');
+
+      // 1. stats header
+      try {
+        const statsResp = await this.api('GET', '/api/brain/stats');
+        this._renderBrainStats(statsResp);
+      } catch (e) {
+        this._renderBrainStats({ stats: { available: false, reason: e.message || 'fetch failed' } });
+      }
+
+      // 2. graph data — default is 300 files, much more than before
+      const qs = force ? '?force=1&topFiles=300' : '?topFiles=300';
+      const graph = await this.api('GET', '/api/brain/graph' + qs);
+      this._brainGraph = graph;
+      this._renderBrainGraph(graph);
+    } catch (e) {
+      this._brainError(e && e.message ? e.message : 'Failed to load brain graph');
+    } finally {
+      this._brainLoading = false;
+    }
+  }
+
+  _renderBrainStats(resp) {
+    const s = resp && resp.stats;
+    const set = (el, v) => { if (el) el.textContent = (v == null ? '—' : Number(v).toLocaleString()); };
+    if (!s || !s.available) {
+      set(this.els.brainStatObs, null);
+      set(this.els.brainStatSumm, null);
+      set(this.els.brainStatSdk, null);
+      set(this.els.brainStatPrompts, null);
+      return;
+    }
+    set(this.els.brainStatObs, s.observations);
+    set(this.els.brainStatSumm, s.sessionSummaries);
+    set(this.els.brainStatSdk, s.sdkSessions);
+    set(this.els.brainStatPrompts, s.userPrompts);
+  }
+
+  _brainError(msg) {
+    const wrap = this.els.brainCanvasWrap;
+    if (!wrap) return;
+    if (this._brainGraphInstance) {
+      try { this._brainGraphInstance._destructor && this._brainGraphInstance._destructor(); } catch (_) {}
+      this._brainGraphInstance = null;
+    }
+    wrap.innerHTML = `<div class="brain-empty">${this._escape(msg)}</div>`;
+  }
+
+  _escape(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[c]);
+  }
+
+  _brainTypeColor(type) {
+    const root = getComputedStyle(document.documentElement);
+    const token = { project: '--mauve', session: '--blue', file: '--green' }[type] || '--overlay1';
+    return root.getPropertyValue(token).trim() || '#cdd6f4';
+  }
+
+  _renderBrainGraph(graph) {
+    const wrap = this.els.brainCanvasWrap;
+    if (!wrap) return;
+
+    if (!graph || !graph.meta || graph.meta.available === false) {
+      const reason = graph && graph.meta && graph.meta.reason || 'claude-mem database unavailable';
+      wrap.innerHTML = `<div class="brain-empty">${this._escape(reason)}</div>`;
+      return;
+    }
+
+    if (typeof ForceGraph === 'undefined') {
+      wrap.innerHTML = `<div class="brain-empty">force-graph library failed to load</div>`;
+      return;
+    }
+
+    wrap.innerHTML = '';
+    const host = document.createElement('div');
+    host.style.width = '100%';
+    host.style.height = '100%';
+    wrap.appendChild(host);
+
+    const nodes = graph.nodes.map(n => Object.assign({}, n));
+    const links = graph.edges.map(e => ({ source: e.source, target: e.target, type: e.type, weight: e.weight }));
+
+    // Build an adjacency index so focus-on-click is O(1).
+    const adj = new Map();
+    const addAdj = (a, b) => {
+      if (!adj.has(a)) adj.set(a, new Set());
+      adj.get(a).add(b);
+    };
+    for (const l of links) { addAdj(l.source, l.target); addAdj(l.target, l.source); }
+    this._brainAdj = adj;
+    this._brainFocusedIds = null;
+    this._brainHoveredId = null;
+
+    // Resolve theme tokens once per render so hover redraw is cheap.
+    const root = getComputedStyle(document.documentElement);
+    const px = (tok) => root.getPropertyValue(tok).trim();
+    const hexToRgb = (hex) => {
+      const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || '');
+      return m ? [parseInt(m[1],16), parseInt(m[2],16), parseInt(m[3],16)] : [200,200,200];
+    };
+    // Blend an rgb triple toward a neutral grey to desaturate.
+    const desaturate = (rgb, amount) => rgb.map((c, i) => {
+      const grey = 150; // slightly-cool neutral
+      return Math.round(c + (grey - c) * amount);
+    });
+    // Raw theme tokens (bright); desaturated variants for the vast majority of nodes.
+    const bright = {
+      project: hexToRgb(px('--mauve') || '#cba6f7'),
+      session: hexToRgb(px('--blue') || '#89b4fa'),
+      file: hexToRgb(px('--green') || '#a6e3a1'),
+      accent: hexToRgb(px('--accent') || '#cba6f7'),
+      text: hexToRgb(px('--text') || '#cdd6f4'),
+      textDim: hexToRgb(px('--text-secondary') || '#bac2de'),
+      textMuted: hexToRgb(px('--text-muted') || '#7f849c'),
+    };
+    const muted = {
+      project: desaturate(bright.project, 0.45),
+      session: desaturate(bright.session, 0.45),
+      file:    desaturate(bright.file,    0.45),
+    };
+    const rgbaFrom = ([r, g, b], a) => `rgba(${r},${g},${b},${a})`;
+    this._brainTheme = { bright, muted };
+
+    const isFocused = (id) => !this._brainFocusedIds || this._brainFocusedIds.has(id);
+    const rgbaNode = (node, focusedEmphasis) => {
+      const dim = this._brainFocusedIds && !isFocused(node.id);
+      if (dim) return rgbaFrom(muted[node.type] || bright.textMuted, 0.12);
+      if (focusedEmphasis) return rgbaFrom(bright.accent, 0.95);
+      return rgbaFrom(muted[node.type] || bright.textMuted, 0.85);
+    };
+
+    const rect = wrap.getBoundingClientRect();
+    const fg = ForceGraph()(host)
+      .width(rect.width || 800)
+      .height(rect.height || 600)
+      .backgroundColor('rgba(0,0,0,0)')
+      .nodeId('id')
+      .nodeLabel(n => `${n.type.toUpperCase()} · ${n.label} · w ${n.weight ?? 1}`)
+      // Size by sqrt(weight) so hubs pop without dwarfing leaves.
+      // nodeVal * nodeRelSize defines the hit-test radius; our custom draw matches.
+      .nodeVal(n => Math.max(1, Math.sqrt(n.weight || 1)))
+      .nodeRelSize(3)
+      .nodeColor(() => 'rgba(0,0,0,0)') // unused — we do the full draw in nodeCanvasObject
+      .linkColor(l => {
+        const s = typeof l.source === 'object' ? l.source.id : l.source;
+        const t = typeof l.target === 'object' ? l.target.id : l.target;
+        const visible = isFocused(s) && isFocused(t);
+        if (this._brainFocusedIds) {
+          return visible
+            ? (l.type === 'file-file' ? rgbaFrom(bright.accent, 0.55) : rgbaFrom(bright.textMuted, 0.7))
+            : 'rgba(255,255,255,0.02)';
+        }
+        // Subtle but visible default links.
+        return l.type === 'file-file' ? rgbaFrom(bright.accent, 0.22) : rgbaFrom(bright.textMuted, 0.18);
+      })
+      .linkWidth(l => {
+        if (l.type === 'file-file') return Math.min(0.5 + (l.weight || 1) * 0.15, 1.6);
+        return 0.55;
+      })
+      .linkCurvature(l => (l.type === 'file-file' ? 0.18 : 0))
+      .onNodeClick(node => {
+        this._focusBrainNode(node);
+        this._inspectBrainNode(node);
+      })
+      .onBackgroundClick(() => {
+        this._focusBrainNode(null);
+        const ins = this.els.brainInspector;
+        if (ins) ins.innerHTML = '<div class="brain-inspector-placeholder">Click a node to inspect.</div>';
+      })
+      .onNodeHover(node => {
+        this._brainHoveredId = node ? node.id : null;
+        host.style.cursor = node ? 'pointer' : 'default';
+      })
+      // Calm physics — warmup off-screen, cooldown early, soft damping.
+      .warmupTicks(100)
+      .cooldownTicks(300)
+      .d3AlphaDecay(0.012)
+      .d3VelocityDecay(0.55);
+
+    // Full custom node draw — gradient orb with inner highlight, soft
+    // ambient halo, accent glow on hover/focused root. Labels fade in
+    // with zoom (Obsidian's "text fade threshold" pattern).
+    fg.nodeCanvasObjectMode(() => 'replace');
+    fg.nodeCanvasObject((node, ctx, globalScale) => {
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
+
+      const focused = isFocused(node.id);
+      const dim = this._brainFocusedIds && !focused;
+      const hovered = this._brainHoveredId === node.id;
+      const isRoot = node.id === this._brainFocusedRootId;
+      const emphasized = hovered || isRoot;
+
+      const baseRgb = muted[node.type] || bright.textMuted;
+      const accentRgb = emphasized ? bright.accent : baseRgb;
+      // Match force-graph's default hit-target size: r = nodeRelSize * sqrt(nodeVal)
+      // where nodeVal = sqrt(weight). So r = 3 * sqrt(sqrt(weight)).
+      // Clamp so enormous projects don't dominate the canvas.
+      const valRoot = Math.pow(Math.max(1, node.weight || 1), 0.25);
+      const r = Math.min(3 * valRoot, 22);
+      if (!Number.isFinite(r) || r <= 0) return;
+
+      const alpha = dim ? 0.2 : 1;
+      const prev = ctx.globalAlpha;
+
+      // ─── Neuron-style rendering ───
+      // Soft bioluminescent blob: NO hard edges anywhere. The visible shape
+      // emerges purely from the alpha falloff of layered radial gradients.
+      // No circle outlines, no arcs to fill — just gradient-filled squares
+      // blended additively so overlapping neurons brighten naturally.
+      // Minimum-glow rendering: flat-ish soft dot, normal blending,
+      // tiny halo only on hover/focused-root. No additive overlap,
+      // no aura field, no specular, no rim.
+      const bodyColor = emphasized ? bright.accent : accentRgb;
+
+      // Small hover/focus halo — only appears when emphasized.
+      if (emphasized && !dim) {
+        const haloR = r * 2.2;
+        if (Number.isFinite(haloR) && haloR > 0) {
+          try {
+            const halo = ctx.createRadialGradient(node.x, node.y, Math.max(r * 0.5, 0.1), node.x, node.y, haloR);
+            halo.addColorStop(0, rgbaFrom(bright.accent, 0.28));
+            halo.addColorStop(1, rgbaFrom(bright.accent, 0));
+            ctx.fillStyle = halo;
+            ctx.fillRect(node.x - haloR, node.y - haloR, haloR * 2, haloR * 2);
+          } catch (_) {}
+        }
+      }
+
+      // Body — soft blob with mild edge fade. No hot center, no nucleus.
+      const bodyR = r * 1.1;
+      try {
+        const body = ctx.createRadialGradient(node.x, node.y, 0, node.x, node.y, bodyR);
+        body.addColorStop(0, rgbaFrom(bodyColor, alpha * 0.95));
+        body.addColorStop(0.7, rgbaFrom(bodyColor, alpha * 0.7));
+        body.addColorStop(1, rgbaFrom(bodyColor, 0));
+        ctx.fillStyle = body;
+        ctx.fillRect(node.x - bodyR, node.y - bodyR, bodyR * 2, bodyR * 2);
+      } catch (_) {
+        ctx.fillStyle = rgbaFrom(bodyColor, alpha * 0.8);
+        ctx.fillRect(node.x - bodyR, node.y - bodyR, bodyR * 2, bodyR * 2);
+      }
+
+      // 6. Labels — zoom-gated (Obsidian-style fade-in)
+      const LOD_MIN = 1.2;
+      const LOD_FULL = 2.0;
+      const alwaysLabel = isRoot || node.type === 'project' || hovered;
+      let labelAlpha = 0;
+      if (alwaysLabel) labelAlpha = dim ? 0 : 1;
+      else if (globalScale >= LOD_MIN) labelAlpha = Math.min(1, (globalScale - LOD_MIN) / (LOD_FULL - LOD_MIN));
+      if (labelAlpha > 0.01 && !dim) {
+        const fontSize = Math.max(10 / globalScale, 2);
+        ctx.font = `${fontSize}px "JetBrains Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        // Subtle text shadow so labels read on busy backgrounds
+        ctx.fillStyle = 'rgba(0,0,0,0.5)';
+        ctx.fillText((node.label || '').slice(0, 32), node.x + 0.5, node.y + r + 3.5);
+        ctx.fillStyle = rgbaFrom(emphasized ? bright.text : bright.textDim, labelAlpha * 0.95);
+        ctx.fillText((node.label || '').slice(0, 32), node.x, node.y + r + 3);
+      }
+
+      ctx.globalAlpha = prev;
+    });
+
+    fg.graphData({ nodes, links });
+
+    // ─── Resize handling (wrap can be 0×0 at init) ───
+    if (this._brainResizeObs) this._brainResizeObs.disconnect();
+    const applySize = () => {
+      const r = wrap.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) fg.width(r.width).height(r.height);
+    };
+    this._brainResizeObs = new ResizeObserver(applySize);
+    this._brainResizeObs.observe(wrap);
+    requestAnimationFrame(applySize);
+    setTimeout(applySize, 150);
+
+    this._brainGraphInstance = fg;
+    this._brainGraphNodes = nodes;
+    this._brainGraphLinks = links;
+    this._brainGraphHost = host;
+
+    // Physics — Obsidian-calm: strong repel with a cap, short links for
+    // file-file clusters, longer for hierarchy. Collision force prevents
+    // overlap (simple O(n²); fine up to ~800 nodes).
+    try {
+      fg.d3Force('charge').strength(-160).distanceMax(320);
+      fg.d3Force('link').distance(l => l.type === 'file-file' ? 28 : 55).strength(l => l.type === 'file-file' ? 0.45 : 0.75);
+    } catch (_) {}
+
+    const collide = (function() {
+      let nodes;
+      const radiusOf = (n) => Math.min(3 * Math.pow(Math.max(1, n.weight || 1), 0.25), 22);
+      function force(alpha) {
+        if (!nodes) return;
+        const padding = 2;
+        for (let i = 0; i < nodes.length; i++) {
+          const a = nodes[i];
+          if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) continue;
+          const ra = radiusOf(a) + padding;
+          for (let j = i + 1; j < nodes.length; j++) {
+            const b = nodes[j];
+            if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
+            const rb = radiusOf(b) + padding;
+            let dx = b.x - a.x, dy = b.y - a.y;
+            let d2 = dx * dx + dy * dy;
+            const min = ra + rb;
+            if (d2 > min * min) continue;
+            const d = Math.sqrt(d2) || 0.01;
+            const push = ((min - d) / d) * alpha * 0.5;
+            dx *= push; dy *= push;
+            a.x -= dx; a.y -= dy;
+            b.x += dx; b.y += dy;
+          }
+        }
+      }
+      force.initialize = function(n) { nodes = n; };
+      return force;
+    })();
+    try { fg.d3Force('collide', collide); } catch (_) {}
+
+    // Filter counts + meta
+    const counts = { project: 0, session: 0, file: 0 };
+    for (const n of nodes) counts[n.type] = (counts[n.type] || 0) + 1;
+    if (this.els.brainCountProject) this.els.brainCountProject.textContent = counts.project;
+    if (this.els.brainCountSession) this.els.brainCountSession.textContent = counts.session;
+    if (this.els.brainCountFile) this.els.brainCountFile.textContent = counts.file;
+    if (this.els.brainMeta) {
+      this.els.brainMeta.textContent = `${nodes.length} nodes · ${links.length} edges · click a node to focus`;
+    }
+  }
+
+  /**
+   * Focus on a node: compute its 1-hop neighborhood and store the set so
+   * draw functions can dim everything else. Pass null to clear.
+   */
+  _focusBrainNode(node) {
+    if (!node) {
+      this._brainFocusedIds = null;
+      this._brainFocusedRootId = null;
+    } else {
+      const ids = new Set([node.id]);
+      const neighbors = this._brainAdj && this._brainAdj.get(node.id);
+      if (neighbors) for (const n of neighbors) ids.add(n);
+      this._brainFocusedIds = ids;
+      this._brainFocusedRootId = node.id;
+    }
+    // Nudge force-graph to redraw — canvas redraws every tick anyway
+    if (this._brainGraphInstance) {
+      try { this._brainGraphInstance.d3ReheatSimulation && this._brainGraphInstance.d3ReheatSimulation(); } catch (_) {}
+    }
+  }
+
+  /** Toggle node/edge visibility based on the filter checkboxes. */
+  applyBrainFilters() {
+    if (!this._brainGraphInstance) return;
+    const active = {};
+    document.querySelectorAll('.brain-filter input[type="checkbox"]').forEach(cb => {
+      active[cb.dataset.filter] = cb.checked;
+    });
+    const keptIds = new Set(this._brainGraphNodes.filter(n => active[n.type]).map(n => n.id));
+    const nodes = this._brainGraphNodes.filter(n => keptIds.has(n.id));
+    const links = this._brainGraphLinks.filter(l => {
+      const s = typeof l.source === 'object' ? l.source.id : l.source;
+      const t = typeof l.target === 'object' ? l.target.id : l.target;
+      return keptIds.has(s) && keptIds.has(t);
+    });
+    this._brainGraphInstance.graphData({ nodes, links });
+  }
+
+  _inspectBrainNode(node) {
+    const ins = this.els.brainInspector;
+    if (!ins || !node) return;
+    const meta = node.meta || {};
+    const metaRows = Object.entries(meta)
+      .filter(([k, v]) => v != null && v !== '')
+      .map(([k, v]) => `
+        <div class="brain-inspector-meta-key">${this._escape(k)}</div>
+        <div class="brain-inspector-meta-value">${this._escape(String(v))}</div>
+      `).join('');
+
+    // Build the "related" list from the adjacency index
+    let relatedBlock = '';
+    if (this._brainAdj && this._brainGraphNodes) {
+      const neighbors = this._brainAdj.get(node.id);
+      if (neighbors && neighbors.size) {
+        const byId = new Map(this._brainGraphNodes.map(n => [n.id, n]));
+        const groups = { project: [], session: [], file: [] };
+        for (const nid of neighbors) {
+          const n = byId.get(nid);
+          if (n && groups[n.type]) groups[n.type].push(n);
+        }
+        const sections = [];
+        for (const [type, list] of Object.entries(groups)) {
+          if (!list.length) continue;
+          list.sort((a, b) => (b.weight || 0) - (a.weight || 0));
+          const chips = list.slice(0, 40).map(n => `
+            <span class="brain-related-chip brain-related-${this._escape(type)}"
+                  data-node-id="${this._escape(n.id)}"
+                  title="${this._escape(n.label || '')}">${this._escape((n.label || '').slice(0, 44))}</span>
+          `).join('');
+          sections.push(`
+            <div class="brain-related-section">
+              <div class="brain-related-head">${type.toUpperCase()} · ${list.length}</div>
+              <div class="brain-related-chips">${chips}${list.length > 40 ? `<span class="brain-related-more">+${list.length - 40} more</span>` : ''}</div>
+            </div>
+          `);
+        }
+        relatedBlock = `<div class="brain-related">${sections.join('')}</div>`;
+      }
+    }
+
+    ins.innerHTML = `
+      <div class="brain-inspector-node-type">${this._escape(node.type)} · weight ${node.weight ?? 1}</div>
+      <div class="brain-inspector-node-label">${this._escape(node.label || node.id)}</div>
+      <div class="brain-inspector-meta">${metaRows}</div>
+      ${relatedBlock}
+    `;
+
+    // Wire chip clicks — jump focus to the related node
+    ins.querySelectorAll('.brain-related-chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        const id = chip.dataset.nodeId;
+        const target = (this._brainGraphNodes || []).find(n => n.id === id);
+        if (target) {
+          this._focusBrainNode(target);
+          this._inspectBrainNode(target);
+          try { this._brainGraphInstance.centerAt(target.x, target.y, 600); this._brainGraphInstance.zoom(2.2, 600); } catch (_) {}
+        }
+      });
+    });
+
+    // Gently zoom to the node
+    try { this._brainGraphInstance.centerAt(node.x, node.y, 600); this._brainGraphInstance.zoom(2.0, 600); } catch (_) {}
+  }
+
+  /**
+   * Ask the brain a natural-language question. POSTs to /api/brain/query,
+   * renders the answer, and highlights cited candidate observations.
+   */
+  async askBrain(question) {
+    const q = (question || '').trim();
+    if (!q) return;
+    const out = this.els.brainChatOutput;
+    const submit = this.els.brainChatSubmit;
+    if (!out) return;
+    out.hidden = false;
+    out.classList.remove('has-error');
+    out.innerHTML = '<div class="brain-chat-thinking">Thinking…</div>';
+    if (submit) submit.disabled = true;
+    try {
+      const resp = await this.api('POST', '/api/brain/query', { question: q });
+      if (resp.error && !resp.answer) {
+        out.classList.add('has-error');
+        out.textContent = resp.error;
+        return;
+      }
+      const cited = (resp.candidates || []).map(c => {
+        const label = `[${c.kind}#${c.id}] ${c.title || ''}`.slice(0, 80);
+        return `<span class="brain-cited-chip" title="${this._escape(c.title || '')}">${this._escape(label)}</span>`;
+      }).join('');
+      const metaLine = resp.tookMs ? `answer · ${resp.candidates.length} cited · ${resp.tookMs}ms` : 'answer';
+      out.innerHTML = `
+        <div class="brain-chat-answer">${this._escape(resp.answer || '(no answer)')}</div>
+        ${cited ? `<div class="brain-chat-cited">${cited}</div>` : ''}
+        <div class="brain-chat-meta">${this._escape(metaLine)}</div>
+      `;
+    } catch (e) {
+      out.classList.add('has-error');
+      out.textContent = 'Query failed: ' + (e && e.message || 'unknown error');
+    } finally {
+      if (submit) submit.disabled = false;
     }
   }
 

@@ -721,6 +721,108 @@ test('AUTH_PASSWORD is not exported from auth module', () => {
   assertEqual(authExports.AUTH_PASSWORD, undefined, 'AUTH_PASSWORD should not be exported');
 });
 
+suite('Brain DB - Read-only claude-mem wrapper');
+
+test('status() is graceful when DB missing', () => {
+  const origEnv = process.env.CLAUDE_MEM_DB;
+  process.env.CLAUDE_MEM_DB = '/tmp/nonexistent-' + Date.now() + '.db';
+  delete require.cache[require.resolve('../src/web/brain/brain-db')];
+  const brainDb = require('../src/web/brain/brain-db');
+  brainDb._reset();
+  const st = brainDb.status();
+  assertEqual(st.available, false);
+  assertNotNull(st.reason);
+  assertNotNull(st.dbPath);
+  if (origEnv === undefined) delete process.env.CLAUDE_MEM_DB;
+  else process.env.CLAUDE_MEM_DB = origEnv;
+});
+
+test('getStats() returns available:false when DB missing', () => {
+  const origEnv = process.env.CLAUDE_MEM_DB;
+  process.env.CLAUDE_MEM_DB = '/tmp/nonexistent-' + Date.now() + '.db';
+  delete require.cache[require.resolve('../src/web/brain/brain-db')];
+  const brainDb = require('../src/web/brain/brain-db');
+  brainDb._reset();
+  const s = brainDb.getStats();
+  assertEqual(s.available, false);
+  if (origEnv === undefined) delete process.env.CLAUDE_MEM_DB;
+  else process.env.CLAUDE_MEM_DB = origEnv;
+});
+
+test('getProjectsBreakdown() returns empty array when DB missing', () => {
+  const origEnv = process.env.CLAUDE_MEM_DB;
+  process.env.CLAUDE_MEM_DB = '/tmp/nonexistent-' + Date.now() + '.db';
+  delete require.cache[require.resolve('../src/web/brain/brain-db')];
+  const brainDb = require('../src/web/brain/brain-db');
+  brainDb._reset();
+  const projects = brainDb.getProjectsBreakdown(10);
+  assert(Array.isArray(projects), 'Should return array');
+  assertEqual(projects.length, 0);
+  if (origEnv === undefined) delete process.env.CLAUDE_MEM_DB;
+  else process.env.CLAUDE_MEM_DB = origEnv;
+});
+
+suite('Brain Graph - canonicalizeFile');
+
+test('absolute path stays absolute, resolves ..', () => {
+  delete require.cache[require.resolve('../src/web/brain/graph-builder')];
+  const g = require('../src/web/brain/graph-builder');
+  assertEqual(g.canonicalizeFile('/home/ubuntu/genly/x/y.ts', 'x'), '/home/ubuntu/genly/x/y.ts');
+  assertEqual(g.canonicalizeFile('/home/ubuntu/genly/x/../y.ts', 'x'), '/home/ubuntu/genly/y.ts');
+});
+
+test('relative path gets prepended with mapped project repo', () => {
+  delete require.cache[require.resolve('../src/web/brain/graph-builder')];
+  const g = require('../src/web/brain/graph-builder');
+  const projectMap = g.getProjectMap();
+  const anyMapped = [...projectMap.keys()][0];
+  if (!anyMapped) return; // /home/ubuntu/genly doesn't exist in test env; skip
+  const canonical = g.canonicalizeFile('some/file.ts', anyMapped);
+  assert(canonical.startsWith(projectMap.get(anyMapped)), 'should prepend repo root: got ' + canonical);
+});
+
+test('unmapped project tags path as relative:', () => {
+  delete require.cache[require.resolve('../src/web/brain/graph-builder')];
+  const g = require('../src/web/brain/graph-builder');
+  const canonical = g.canonicalizeFile('some/file.ts', '__does_not_exist__');
+  assert(canonical.startsWith('relative:__does_not_exist__/'), 'got: ' + canonical);
+});
+
+test('empty or http paths return null', () => {
+  delete require.cache[require.resolve('../src/web/brain/graph-builder')];
+  const g = require('../src/web/brain/graph-builder');
+  assertEqual(g.canonicalizeFile('', 'x'), null);
+  assertEqual(g.canonicalizeFile(null, 'x'), null);
+  assertEqual(g.canonicalizeFile('http://example.com/x', 'x'), null);
+});
+
+test('buildGraph returns empty shape when DB missing', () => {
+  const origEnv = process.env.CLAUDE_MEM_DB;
+  process.env.CLAUDE_MEM_DB = '/tmp/nonexistent-' + Date.now() + '.db';
+  delete require.cache[require.resolve('../src/web/brain/brain-db')];
+  delete require.cache[require.resolve('../src/web/brain/graph-builder')];
+  const brainDb = require('../src/web/brain/brain-db');
+  brainDb._reset();
+  const g = require('../src/web/brain/graph-builder');
+  g._invalidate();
+  const out = g.buildGraph({ scope: 'default', force: true });
+  assert(Array.isArray(out.nodes));
+  assert(Array.isArray(out.edges));
+  assertEqual(out.meta.available, false);
+  if (origEnv === undefined) delete process.env.CLAUDE_MEM_DB;
+  else process.env.CLAUDE_MEM_DB = origEnv;
+});
+
+test('buildGraph unknown scope returns empty with reason', () => {
+  delete require.cache[require.resolve('../src/web/brain/graph-builder')];
+  const g = require('../src/web/brain/graph-builder');
+  g._invalidate();
+  const out = g.buildGraph({ scope: 'bogus', force: true });
+  assertEqual(out.nodes.length, 0);
+  assertEqual(out.meta.available, false);
+  assertNotNull(out.meta.reason);
+});
+
 // ──────────────────────────────────────────────────────
 // Results
 
