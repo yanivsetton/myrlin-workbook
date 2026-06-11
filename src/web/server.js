@@ -28,6 +28,42 @@ const td = require('../core/td-adapter');
 const { getDataDir } = require('../utils/data-dir');
 const { Worker } = require('worker_threads');
 
+// Plan 15-01 (DISC-03): provider registry and Claude provider object.
+// The registry resolves session.provider tags to provider objects via
+// getProviderForSession(); claudeProvider supplies cliBinary and
+// findArtifactPath wrappers that route handlers dispatch through so the
+// abstraction is ready for Phase 17 (Codex) without further surgery.
+const registry = require('../providers');
+const claudeProvider = require('../providers/claude');
+
+/**
+ * Resolve the Provider object for a session record. Reads session.provider,
+ * falls back to claudeProvider for missing tags (defense in depth on top of
+ * the state-load normalization from Plan 14-02), and returns the provider
+ * via registry.getProvider. Returns null only if the registry has no
+ * provider with the resolved id (a corrupt session record tagged with a
+ * never-shipped provider id; should never happen in practice but the
+ * route handlers defensively check).
+ *
+ * Plan 15-01 (DISC-03). Used by every transcript-artifact lookup in
+ * route handlers; refactored from direct helper calls so the
+ * abstraction is ready for Phase 17 (Codex).
+ *
+ * @param {Object|null} session - Session record from store.getSession.
+ *                                Tolerates null (returns null).
+ * @returns {Object|null} Provider object, or null if unresolvable.
+ */
+function getProviderForSession(session) {
+  if (!session) return null;
+  // Defensive default: state-load normalization in src/state/store.js already
+  // backfills session.provider, but this helper is the second layer guarding
+  // any session record that bypassed _tryLoadFile (test fixtures, in-memory
+  // mutations, etc.). The literal carries the allowlist marker so the grep
+  // gate in test/grep-gate.test.js is satisfied.
+  const id = session.provider || 'claude'; // gsd:provider-literal-allowed (defensive default; matches state-load normalization)
+  return registry.getProvider(id);
+}
+
 // ─── Cost Worker Thread ──────────────────────────────────
 // Offloads JSONL parsing to a background thread to prevent
 // terminal I/O freezes during cost calculation.
@@ -760,6 +796,151 @@ app.delete('/api/workspaces/:id/docs/:section/:index', requireAuth, (req, res) =
 });
 
 // ──────────────────────────────────────────────────────────
+//  PINNED NOTES
+//  Per-session pinned note indices, persisted as JSON files
+//  under ~/.myrlin/pinned-notes/{workspaceId}.json
+//  Format: { [sessionId]: [noteIndex, ...] }
+// ──────────────────────────────────────────────────────────
+
+/**
+ * Return the directory used to store pinned-note files.
+ * Creates it if it does not already exist.
+ * @returns {string}
+ */
+function getPinnedNotesDir() {
+  const dir = path.join(getDataDir(), 'pinned-notes');
+  require('fs').mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * Read the pinned-notes map for a workspace from disk.
+ * Returns {} if the file does not exist or cannot be parsed.
+ * @param {string} workspaceId
+ * @returns {{ [sessionId: string]: number[] }}
+ */
+function getPinnedNotes(workspaceId) {
+  const file = path.join(getPinnedNotesDir(), `${workspaceId}.json`);
+  try {
+    const raw = require('fs').readFileSync(file, 'utf-8');
+    return JSON.parse(raw);
+  } catch (_) {
+    return {};
+  }
+}
+
+/**
+ * Atomically write the pinned-notes map for a workspace.
+ * Writes to a temp file then renames to ensure no partial reads.
+ * @param {string} workspaceId
+ * @param {{ [sessionId: string]: number[] }} data
+ */
+function savePinnedNotes(workspaceId, data) {
+  const fs = require('fs');
+  const dir = getPinnedNotesDir();
+  const file = path.join(dir, `${workspaceId}.json`);
+  const tmp = path.join(dir, `.tmp.${Date.now()}.${workspaceId}.json`);
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * Add noteIndex to the pinned list for sessionId, deduplicating.
+ * @param {string} wsId
+ * @param {string} sessionId
+ * @param {number} noteIndex
+ */
+function pin(wsId, sessionId, noteIndex) {
+  const data = getPinnedNotes(wsId);
+  const existing = data[sessionId] || [];
+  if (!existing.includes(noteIndex)) {
+    existing.push(noteIndex);
+  }
+  data[sessionId] = existing;
+  savePinnedNotes(wsId, data);
+}
+
+/**
+ * Remove noteIndex from the pinned list for sessionId.
+ * @param {string} wsId
+ * @param {string} sessionId
+ * @param {number} noteIndex
+ */
+function unpin(wsId, sessionId, noteIndex) {
+  const data = getPinnedNotes(wsId);
+  if (!data[sessionId]) return;
+  data[sessionId] = data[sessionId].filter(i => i !== noteIndex);
+  savePinnedNotes(wsId, data);
+}
+
+/**
+ * GET /api/workspaces/:id/pinned-notes
+ * Returns the full pinned-notes map: { [sessionId]: [noteIndex, ...] }
+ */
+app.get('/api/workspaces/:id/pinned-notes', requireAuth, (req, res) => {
+  const store = getStore();
+  const ws = store.getWorkspace(req.params.id);
+  if (!ws) return res.status(404).json({ error: 'Workspace not found.' });
+
+  const data = getPinnedNotes(req.params.id);
+  return res.json(data);
+});
+
+/**
+ * POST /api/workspaces/:id/pinned-notes
+ * Body: { sessionId, noteIndex, action: 'pin' | 'unpin' }
+ * Pins or unpins a note index for a session.
+ */
+app.post('/api/workspaces/:id/pinned-notes', requireAuth, (req, res) => {
+  const store = getStore();
+  const ws = store.getWorkspace(req.params.id);
+  if (!ws) return res.status(404).json({ error: 'Workspace not found.' });
+
+  const { sessionId, noteIndex, action } = req.body || {};
+  if (!sessionId || noteIndex === undefined || noteIndex === null) {
+    return res.status(400).json({ error: 'sessionId and noteIndex are required.' });
+  }
+  const idx = parseInt(noteIndex, 10);
+  if (isNaN(idx) || idx < 0) {
+    return res.status(400).json({ error: 'noteIndex must be a non-negative integer.' });
+  }
+
+  if (action === 'unpin') {
+    unpin(req.params.id, sessionId, idx);
+  } else {
+    pin(req.params.id, sessionId, idx);
+  }
+  return res.json({ success: true });
+});
+
+/**
+ * GET /api/workspaces/:id/pinned-notes/:sessionId
+ * Returns resolved note objects for the session's pinned indices.
+ * Response: { notes: [{ text, timestamp }, ...] }
+ * Returns empty array (not 404) if the session has no pins.
+ */
+app.get('/api/workspaces/:id/pinned-notes/:sessionId', requireAuth, (req, res) => {
+  const store = getStore();
+  const ws = store.getWorkspace(req.params.id);
+  if (!ws) return res.status(404).json({ error: 'Workspace not found.' });
+
+  const data = getPinnedNotes(req.params.id);
+  const indices = data[req.params.sessionId] || [];
+
+  if (indices.length === 0) {
+    return res.json({ notes: [] });
+  }
+
+  const docs = store.getWorkspaceDocs(req.params.id);
+  const allNotes = (docs && docs.notes) ? docs.notes : [];
+  const notes = indices
+    .filter(i => i >= 0 && i < allNotes.length)
+    .map(i => ({ text: allNotes[i].text, timestamp: allNotes[i].timestamp }));
+
+  return res.json({ notes });
+});
+
+// ──────────────────────────────────────────────────────────
 //  TD TASK INTEGRATION
 //  These endpoints bridge myrlin's docs panel to the `td` CLI
 //  (github.com/marcus/td). All td commands run in the context
@@ -865,6 +1046,39 @@ app.put('/api/workspaces/:id/td/repodir', requireAuth, (req, res) => {
 
   store.updateWorkspace(req.params.id, { tdRepoDir: repoDir });
   return res.json({ success: true, repoDir });
+});
+
+/**
+ * GET /api/td/projects
+ * Return all workspaces that have td initialized, with their resolved repo dirs.
+ * Used by the Tasks > td panel dropdown.
+ */
+app.get('/api/td/projects', requireAuth, (req, res) => {
+  const store = getStore();
+  const allWorkspaces = store.getAllWorkspacesList();
+  const projects = [];
+  for (const ws of allWorkspaces) {
+    const repoDir = resolveTdRepoDir(store, ws.id);
+    if (repoDir && td.isInitialized(repoDir)) {
+      projects.push({ name: ws.name, repoDir, workspaceId: ws.id });
+    }
+  }
+  return res.json({ projects });
+});
+
+/**
+ * GET /api/td/issues?dir=<path>
+ * List td issues for an explicit repo directory (not workspace-scoped).
+ * Allows the Tasks panel to show issues for whatever dir is focused.
+ * Query: ?dir=<absolute-path>, ?status=open|in_progress|...
+ */
+app.get('/api/td/issues', requireAuth, async (req, res) => {
+  const dir = req.query.dir ? decodeURIComponent(req.query.dir) : null;
+  if (!dir) return res.status(400).json({ error: 'dir query parameter required.' });
+  if (!td.isInitialized(dir)) return res.status(400).json({ error: 'td is not initialized in this directory.' });
+  const filters = req.query.status ? { status: req.query.status } : {};
+  const issues = await td.listIssues(dir, filters, getTdBinary());
+  return res.json({ issues, repoDir: dir });
 });
 
 /**
@@ -1206,7 +1420,7 @@ app.get('/api/sessions', requireAuth, (req, res) => {
  * Body: { name, workspaceId, workingDir?, topic?, command?, resumeSessionId? }
  */
 app.post('/api/sessions', requireAuth, (req, res) => {
-  const { name, workspaceId, workingDir, topic, command, resumeSessionId } = req.body || {};
+  const { name, workspaceId, workingDir, topic, command, resumeSessionId, provider } = req.body || {};
 
   if (!name || typeof name !== 'string' || name.trim().length === 0) {
     return res.status(400).json({ error: 'Session name is required.' });
@@ -1218,8 +1432,9 @@ app.post('/api/sessions', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'workspaceId is required.' });
   }
 
-  // Validate fields that flow into shell commands
-  const safeCommand = command ? sanitizeCommand(command) : 'claude';
+  // Validate fields that flow into shell commands. Default v1.1 back-compat:
+  // claudeProvider.cliBinary (Plan 15-01 replaced the bare provider-name literal).
+  const safeCommand = command ? sanitizeCommand(command) : claudeProvider.cliBinary;
   if (command && !safeCommand) {
     return res.status(400).json({ error: 'Invalid command. Must not contain shell metacharacters.' });
   }
@@ -1230,6 +1445,21 @@ app.post('/api/sessions', requireAuth, (req, res) => {
   const safeResumeId = resumeSessionId ? sanitizeSessionId(resumeSessionId) : null;
   if (resumeSessionId && !safeResumeId) {
     return res.status(400).json({ error: 'Invalid resume session ID.' });
+  }
+
+  // alpha.7: validate + propagate `provider` from the request body. Without
+  // this, a Codex Desktop session adopted via "Add to Project" lost its
+  // provider tag and silently defaulted via the read-side normalizer.
+  // Downstream actions (Start, Start (Bypass), Restart) then launched
+  // the wrong CLI against a non-matching session UUID, producing
+  // confusing errors. Validation regex matches the registry's allowed
+  // id shape.
+  let safeProvider = null;
+  if (provider !== undefined && provider !== null) {
+    if (typeof provider !== 'string' || !/^[a-z][a-z0-9_-]{0,32}$/.test(provider)) {
+      return res.status(400).json({ error: 'Invalid provider id.' });
+    }
+    safeProvider = provider;
   }
 
   const store = getStore();
@@ -1244,6 +1474,15 @@ app.post('/api/sessions', requireAuth, (req, res) => {
 
   if (!session) {
     return res.status(404).json({ error: 'Workspace not found. Cannot create session.' });
+  }
+
+  // Apply provider tag through updateSession so the session is persisted
+  // with the correct provider. The two-step (create then update) keeps
+  // createSession's signature stable; a future schema bump can fold the
+  // field into the constructor.
+  if (safeProvider) {
+    store.updateSession(session.id, { provider: safeProvider });
+    session.provider = safeProvider;
   }
 
   return res.status(201).json({ session });
@@ -1261,7 +1500,8 @@ app.put('/api/sessions/:id', requireAuth, (req, res) => {
   if (updates.command !== undefined) {
     const safe = sanitizeCommand(updates.command);
     if (!safe && updates.command) return res.status(400).json({ error: 'Invalid command. Must not contain shell metacharacters.' });
-    updates.command = safe || 'claude';
+    // Plan 15-01: default v1.1 back-compat is claudeProvider.cliBinary.
+    updates.command = safe || claudeProvider.cliBinary;
   }
   if (updates.workingDir !== undefined) {
     const safe = sanitizeWorkingDir(updates.workingDir);
@@ -1313,7 +1553,9 @@ app.put('/api/sessions/:id', requireAuth, (req, res) => {
       setImmediate(() => {
         try {
           const resumeSessionId = session.resumeSessionId || req.params.id;
-          const jsonlPath = findJsonlFile(resumeSessionId);
+          // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+          const provider = getProviderForSession(session);
+          const jsonlPath = provider ? provider.findArtifactPath(resumeSessionId) : null;
           if (jsonlPath) {
             const summaryText = generateSessionSummary(jsonlPath);
             const fullSummary = `**${session.name}**: ${summaryText}`;
@@ -1361,7 +1603,7 @@ function enrichPinnedTerminal(store, pin) {
     sessionId: pin.sessionId,
     createdAt: pin.createdAt,
     name: session.name || session.id,
-    command: session.command || 'claude',
+    command: session.command || 'claude', // gsd:provider-literal-allowed
     workingDir: session.workingDir || '',
     resumeSessionId: session.resumeSessionId || null,
     bypassPermissions: !!session.bypassPermissions,
@@ -1409,6 +1651,145 @@ app.delete('/api/pinned-terminals/by-session/:sessionId', requireAuth, (req, res
   const removed = store.removePinnedTerminalBySession(req.params.sessionId);
   if (!removed) return res.status(404).json({ error: 'Session is not pinned.' });
   return res.json({ success: true });
+});
+
+/**
+ * PUT /api/sessions/:id/provider-settings
+ *
+ * Phase 21 Plan 21-01: persist per-session provider settings.
+ *
+ * Request body: { settings: { ...providerSpecificFields } }
+ *   For Codex sessions, accepted keys are: model, sandbox, approvalPolicy,
+ *   reasoningEffort, bypassApprovalsAndSandbox, features.
+ *
+ * Validation:
+ *   - 404 if session id is unknown
+ *   - 400 if body.settings is not a plain object
+ *   - 400 if any key is unknown or its value fails the per-key allow-list
+ *   - 400 if a free-form string value contains shell-unsafe characters
+ *
+ * Response: 200 with the canonical persisted bundle.
+ *
+ * Note: pty-manager re-reads providerSettings from the store on every
+ * spawn, so a setting change takes effect the next time the pane is
+ * (re)started. The frontend surfaces a toast hint after a successful PUT.
+ */
+const CODEX_SANDBOX_VALUES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const CODEX_APPROVAL_VALUES = new Set(['untrusted', 'on-failure', 'on-request', 'never']);
+const CODEX_EFFORT_VALUES = new Set(['minimal', 'low', 'medium', 'high']);
+const CODEX_FEATURE_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+const CODEX_MODEL_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+const CODEX_ALLOWED_KEYS = new Set([
+  'model', 'sandbox', 'approvalPolicy', 'reasoningEffort',
+  'bypassApprovalsAndSandbox', 'features',
+]);
+
+function validateCodexProviderSettings(settings) {
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+    return { ok: false, error: 'settings must be a plain object' };
+  }
+  for (const key of Object.keys(settings)) {
+    if (!CODEX_ALLOWED_KEYS.has(key)) {
+      return { ok: false, error: 'unknown setting key: ' + key };
+    }
+  }
+  if (settings.model !== undefined) {
+    if (typeof settings.model !== 'string' || !CODEX_MODEL_ID_RE.test(settings.model) || SHELL_UNSAFE.test(settings.model)) {
+      return { ok: false, error: 'invalid model id' };
+    }
+  }
+  if (settings.sandbox !== undefined && !CODEX_SANDBOX_VALUES.has(settings.sandbox)) {
+    return { ok: false, error: 'invalid sandbox value' };
+  }
+  if (settings.approvalPolicy !== undefined && !CODEX_APPROVAL_VALUES.has(settings.approvalPolicy)) {
+    return { ok: false, error: 'invalid approvalPolicy value' };
+  }
+  if (settings.reasoningEffort !== undefined && !CODEX_EFFORT_VALUES.has(settings.reasoningEffort)) {
+    return { ok: false, error: 'invalid reasoningEffort value' };
+  }
+  if (settings.bypassApprovalsAndSandbox !== undefined && typeof settings.bypassApprovalsAndSandbox !== 'boolean') {
+    return { ok: false, error: 'bypassApprovalsAndSandbox must be boolean' };
+  }
+  if (settings.features !== undefined) {
+    if (!Array.isArray(settings.features)) {
+      return { ok: false, error: 'features must be an array' };
+    }
+    for (const name of settings.features) {
+      if (typeof name !== 'string' || !CODEX_FEATURE_NAME_RE.test(name) || SHELL_UNSAFE.test(name)) {
+        return { ok: false, error: 'invalid feature name: ' + name };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+app.put('/api/sessions/:id/provider-settings', requireAuth, (req, res) => {
+  const store = getStore();
+  const sessionId = req.params.id;
+  const session = store.getSession(sessionId);
+  const settings = req.body && req.body.settings;
+  if (settings === undefined || settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+    return res.status(400).json({ error: 'settings must be a plain object' });
+  }
+
+  // Provider resolution. Three sources, priority high → low:
+  //   1. session.provider when a Myrlin store record exists (authoritative).
+  //   2. req.body.provider when the caller explicitly tags an ad-hoc session
+  //      (the typical Codex Desktop right-click-opened pane case where
+  //      :id is the Codex UUID and no store record exists).
+  //   3. None → 404 (ad-hoc PUT without provider tag is ambiguous: we can't
+  //      know which enum allow-list to validate against).
+  let providerId = null;
+  let isAdHoc = false;
+  if (session) {
+    providerId = session.provider || 'claude'; // gsd:provider-literal-allowed (back-compat default for un-tagged legacy sessions)
+  } else if (typeof req.body.provider === 'string' && /^[a-z][a-z0-9_-]{0,32}$/.test(req.body.provider)) {
+    // alpha.6 ad-hoc fallback: allow per-(provider, upstream-uuid) settings
+    // for discovered sessions that have no Myrlin store entry yet.
+    providerId = req.body.provider;
+    isAdHoc = true;
+    // The url :id must look like a safe upstream session id (the same
+    // shell-safe shape resumeSessionId uses elsewhere). Reject otherwise so
+    // a hostile caller can't pollute state with arbitrary keys.
+    if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
+      return res.status(400).json({ error: 'invalid session id for ad-hoc provider-settings' });
+    }
+  } else {
+    return res.status(404).json({ error: 'Session not found.' });
+  }
+
+  // Per-provider validation. Today only Codex has a settings surface; Claude
+  // gets a 400 until a future plan defines its bundle shape.
+  if (providerId === 'codex') { // gsd:provider-literal-allowed
+    const check = validateCodexProviderSettings(settings);
+    if (!check.ok) {
+      return res.status(400).json({ error: check.error });
+    }
+  } else {
+    return res.status(400).json({ error: 'provider does not accept provider-settings: ' + providerId });
+  }
+
+  if (isAdHoc) {
+    store.setProviderSessionSettings(providerId, sessionId, settings);
+    return res.json({
+      success: true,
+      sessionId,
+      provider: providerId,
+      settings,
+      adHoc: true,
+    });
+  }
+
+  const updated = store.updateSessionProviderSettings(sessionId, providerId, settings);
+  if (!updated) {
+    return res.status(404).json({ error: 'Session not found.' });
+  }
+  return res.json({
+    success: true,
+    sessionId,
+    provider: providerId,
+    settings: updated.providerSettings[providerId],
+  });
 });
 
 /**
@@ -1540,357 +1921,393 @@ app.get('/api/stats', requireAuth, (req, res) => {
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+// Claude path-decode helpers, MOVED to src/providers/claude/path-decode.js (Plan 14-03 / ABST-03).
+// Transcript artifact lookups were also lifted into path-decode.js by Plan 15-01
+// (DISC-03) and are NO LONGER required directly here; route handlers dispatch
+// through getProviderForSession + claudeProvider.findArtifactPath /
+// findArtifactByWorkingDir so the abstraction is ready for Phase 17 (Codex).
+const {
+  decodeClaudePath,
+  greedyFsWalk,
+  resolveProjectPath,
+  getOriginalPathFromJsonl,
+  getProjectDisplayName,
+  isLikelyFailedCJKDecode,
+  CJK_REGEX,
+} = require('../providers/claude/path-decode');
+// Claude parse helpers, MOVED to src/providers/claude/parse.js (Plan 14-03 / ABST-03).
+const { extractCustomTitle, extractSessionName } = require('../providers/claude/parse');
 
-// ─── Discover Cache (30s TTL) ──────────────────────────────
-let _discoverCache = null;
-let _discoverCacheTime = 0;
+// ─── Discover Cache (30s TTL, per-provider) ──────────────────────────────
+// Plan 15-02 (DISC-05): per-provider cache keyed by provider id. Toggling
+// a single provider does NOT invalidate other providers' cache entries; the
+// TTL check happens per-key so a fresh scan for Codex does not force a
+// re-walk of Claude's tree. Plan 15-03's PUT /api/providers/:id/enabled
+// handler invokes _discoverCache.delete(id) on toggle-off to drop the
+// toggled provider's slot while leaving sibling slots intact.
+const _discoverCache = new Map(); // Map<providerId, {data: Array, time: number}>
 const DISCOVER_CACHE_TTL = 30000; // 30 seconds
 
 /**
- * GET /api/discover
- * Scans ~/.claude/projects/ for all Claude Code sessions.
- * Returns projects with their session counts, paths, and total file sizes.
- * Results are cached in memory for 30 seconds.
+ * Group a provider's ProviderSession[] return into the v1.2 per-project
+ * accordion shape the existing frontend renders. Grouping key is
+ * projectPath (the resolved cwd). Each output entry has:
+ *   { encodedName, realPath, displayName, failedDecode, dirExists,
+ *     hasClaudeMd, sessionCount, totalSize, lastActive,
+ *     sessions: [{ claudeSessionId, modified, size, title, provider }] }
+ *
+ * encodedName comes from the provider's session record (Plan 15-02 added
+ * it to claudeProvider.discover); for providers that don't expose it
+ * the field is set to null and the display-name fallback uses realPath.
+ *
+ * Plan 15-02 (DISC-01).
+ *
+ * @param {Array} sessions - ProviderSession[] from provider.discover().
+ * @param {Object} provider - The provider object (used for provider.id tagging).
+ * @returns {Array} Project accordion array, sorted by lastActive descending.
  */
-app.get('/api/discover', requireAuth, (req, res) => {
+function groupProviderSessionsForUI(sessions, provider) {
+  const byProject = new Map();
+  for (const s of sessions) {
+    const key = s.projectPath || '(unknown)';
+    let bucket = byProject.get(key);
+    if (!bucket) {
+      bucket = {
+        provider: provider.id, // Frontend render filter reads this on the bucket; without it non-Claude provider buckets default to the Claude id via the fallback at app.js renderProjects and never match the corresponding tab.
+        realPath: s.projectPath || '(unknown)',
+        encodedName: s.encodedName || null,
+        displayName: null,
+        failedDecode: false,
+        dirExists: false,
+        hasClaudeMd: false,
+        sessionCount: 0,
+        totalSize: 0,
+        lastActive: null,
+        sessions: [],
+      };
+      byProject.set(key, bucket);
+    }
+    bucket.sessionCount++;
+    bucket.totalSize += (s.sizeBytes || 0);
+    if (!bucket.lastActive || (s.lastActive && new Date(s.lastActive) > new Date(bucket.lastActive))) {
+      bucket.lastActive = s.lastActive;
+    }
+    bucket.sessions.push({
+      claudeSessionId: s.providerSessionId, // legacy field name; v1.1 frontend uses this key
+      provider: provider.id,
+      modified: s.lastActive,
+      size: s.sizeBytes,
+      title: s.title || null,
+    });
+  }
+
+  const projects = Array.from(byProject.values());
+  for (const p of projects) {
+    p.displayName = getProjectDisplayName(p.encodedName || p.realPath, p.realPath);
+    p.failedDecode = p.encodedName ? isLikelyFailedCJKDecode(p.encodedName) : false;
+    try { p.dirExists = fs.existsSync(p.realPath); } catch (_) { /* ignore */ }
+    try { p.hasClaudeMd = fs.existsSync(path.join(p.realPath, 'CLAUDE.md')); } catch (_) { /* ignore */ }
+    p.sessions.sort((a, b) => new Date(b.modified) - new Date(a.modified));
+  }
+  projects.sort((a, b) => {
+    if (!a.lastActive) return 1;
+    if (!b.lastActive) return -1;
+    return new Date(b.lastActive) - new Date(a.lastActive);
+  });
+  return projects;
+}
+
+/**
+ * GET /api/discover
+ * Plan 15-02 (DISC-01/02/04/05): per-provider registry dispatcher.
+ *
+ * Default response shape: { projects: { <providerId>: [<ProjectAccordion>...] } }
+ * where projects is a plain object keyed by registered-and-enabled provider id.
+ * Each session record inside the per-project accordion carries a provider tag.
+ *
+ * Backward compat: ?legacy=1 returns the v1.1 array shape
+ * { projects: [<ProjectAccordion>...] } populated with Claude entries only.
+ * Codex entries are dropped from the legacy response intentionally; pre-v1.2
+ * callers do not understand provider tagging. New callers should consume the
+ * default object shape.
+ *
+ * Snapshot semantics (DISC-04, PITFALL F7): registry.listEnabled() is called
+ * ONCE on the first executable line of the route, ensuring a mid-request
+ * toggle cannot produce a half-toggled response.
+ *
+ * Per-provider cache (DISC-05): _discoverCache is a Map keyed by provider id;
+ * toggling a single provider does NOT invalidate other providers' cache
+ * entries.
+ *
+ * Provider failure isolation: if a provider.discover throws, that provider's
+ * slot is set to [] and the error is logged via console.error; other
+ * providers' results are preserved.
+ *
+ * Query params:
+ *   ?refresh=true  bypass cache for all enabled providers
+ *   ?legacy=1      return v1.1 array shape (Claude-only)
+ */
+app.get('/api/discover', requireAuth, async (req, res) => {
   const now = Date.now();
   const forceRefresh = req.query.refresh === 'true';
-  if (!forceRefresh && _discoverCache && (now - _discoverCacheTime) < DISCOVER_CACHE_TTL) {
-    return res.json(_discoverCache);
+  const wantLegacy = req.query.legacy === '1';
+
+  // PITFALL F7: snapshot the enabled providers ONCE at request entry.
+  // A mid-request toggle does NOT change this snapshot. The Set inside
+  // the registry mutates, but our local array is a fresh copy.
+  const enabled = registry.listEnabled();
+  if (enabled.length === 0) {
+    return res.json(wantLegacy ? { projects: [] } : { projects: {} });
   }
 
-  const claudeDir = path.join(os.homedir(), '.claude', 'projects');
-
-  if (!fs.existsSync(claudeDir)) {
-    const result = { projects: [] };
-    _discoverCache = result;
-    _discoverCacheTime = now;
-    return res.json(result);
-  }
-
-  try {
-    const entries = fs.readdirSync(claudeDir, { withFileTypes: true });
-    const projects = [];
-
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-
-      const projectDir = path.join(claudeDir, entry.name);
-      const realPath = resolveProjectPath(projectDir, entry.name);
-
-      // Count .jsonl session files and compute total size
-      let sessionFiles = [];
-      let totalSize = 0;
+  const projects = {};
+  for (const provider of enabled) {
+    let entry = _discoverCache.get(provider.id);
+    if (forceRefresh || !entry || (now - entry.time) >= DISCOVER_CACHE_TTL) {
       try {
-        sessionFiles = fs.readdirSync(projectDir)
-          .filter(f => f.endsWith('.jsonl'))
-          .map(f => {
-            const stat = fs.statSync(path.join(projectDir, f));
-            totalSize += stat.size;
-            return { name: f.replace('.jsonl', ''), modified: stat.mtime, size: stat.size };
-          })
-          .sort((a, b) => b.modified - a.modified);
-      } catch (_) {
-        // skip if can't read
+        const sessions = await provider.discover({ forceRefresh });
+        if (!Array.isArray(sessions)) {
+          throw new Error('provider.discover returned non-array');
+        }
+        const grouped = groupProviderSessionsForUI(sessions, provider);
+        entry = { data: grouped, time: now };
+        _discoverCache.set(provider.id, entry);
+      } catch (err) {
+        console.error('[discover] provider ' + provider.id + ' failed: ' + (err && err.message ? err.message : err));
+        entry = { data: [], time: now };
+        _discoverCache.set(provider.id, entry);
       }
-
-      // Check for CLAUDE.md
-      let hasClaudeMd = false;
-      try {
-        hasClaudeMd = fs.existsSync(path.join(realPath, 'CLAUDE.md'));
-      } catch (_) {}
-
-      // Check if directory actually exists
-      let dirExists = false;
-      try {
-        dirExists = fs.existsSync(realPath);
-      } catch (_) {}
-
-      // Generate a display name that handles failed CJK decoding gracefully
-      const displayName = getProjectDisplayName(entry.name, realPath);
-      const failedDecode = isLikelyFailedCJKDecode(entry.name);
-
-      projects.push({
-        encodedName: entry.name,
-        realPath,
-        displayName,
-        failedDecode,
-        dirExists,
-        hasClaudeMd,
-        sessionCount: sessionFiles.length,
-        totalSize,
-        lastActive: sessionFiles.length > 0 ? sessionFiles[0].modified : null,
-        sessions: sessionFiles.map(s => ({ name: s.name, modified: s.modified, size: s.size })),
-      });
     }
-
-    // Sort by lastActive descending
-    projects.sort((a, b) => {
-      if (!a.lastActive) return 1;
-      if (!b.lastActive) return -1;
-      return new Date(b.lastActive) - new Date(a.lastActive);
-    });
-
-    const result = { projects };
-    _discoverCache = result;
-    _discoverCacheTime = now;
-    return res.json(result);
-  } catch (err) {
-    return res.status(500).json({ error: 'Failed to scan projects: ' + err.message });
+    projects[provider.id] = entry.data;
   }
+
+  if (wantLegacy) {
+    // v1.1 shape: array of project accordions, Claude-only. Codex entries
+    // are dropped intentionally; pre-v1.2 callers do not understand provider
+    // tagging. New callers should consume the default object shape. We
+    // source the key from claudeProvider.id (registry-sourced provider name)
+    // so the grep gate stays clean without an allowlist marker.
+    const claudeProjects = projects[claudeProvider.id] || [];
+    return res.json({ projects: claudeProjects });
+  }
+
+  // Plan 22-01: include ad-hoc provider-settings keyed by upstream
+  // session UUID so the bottom status strip can hydrate on first render
+  // for discovered Codex Desktop sessions that have no Myrlin store
+  // record. The frontend reads state.adHocProviderSettings from this
+  // field; only `codex` carries data today, but the shape is open for
+  // future providers (gemini, etc.).
+  const store = getStore();
+  const adHocRoot = (store._state && store._state.providerSessionSettings) || {};
+  return res.json({ projects, adHocProviderSettings: adHocRoot });
+});
+
+
+// ──────────────────────────────────────────────────────────
+//  PROVIDERS - Registry-backed metadata + toggle endpoints
+//  Plan 15-03 (DISC-06, DISC-07). The two endpoints below expose the
+//  Provider registry surface to the frontend. GET returns the tile
+//  shape including a PATH-probe `available` flag; PUT persists toggle
+//  state and runs provider lifecycle hooks. Both routes use the
+//  existing requireAuth middleware. Routes are declared HERE,
+//  immediately after GET /api/discover, so Express's declaration-order
+//  matching reaches them before any later wildcard catch-alls and so
+//  the provider surface lives in one contiguous block in the source.
+// ──────────────────────────────────────────────────────────
+
+// ─── Availability Probe Cache (30s TTL) ────────────────────
+// Keyed by cliBinary so two providers that happen to share a binary
+// name share a probe result. The cache is module-local and reset only
+// by process restart or explicit ?refresh=true on a request.
+const _availabilityCache = new Map(); // Map<cliBinary, {available: boolean, time: number}>
+const AVAILABILITY_CACHE_TTL = 30000; // 30 seconds
+
+/**
+ * Probe whether the given CLI binary is on PATH. Uses `where` on Windows
+ * and `which` on POSIX. Result is cached for 30s to avoid spawning a
+ * subprocess on every /api/providers request. The cache is keyed by
+ * cliBinary so two providers sharing a binary name share a result.
+ *
+ * The probe has a hard 2-second timeout per spawn so a misbehaving PATH
+ * entry (slow network filesystem, dead drive, etc.) cannot block the
+ * Node event loop for more than 2s per cache miss.
+ *
+ * Defense in depth: JSON.stringify on cliBinary defends against any
+ * shell-special characters in a future provider's binary name. Today
+ * every registered provider's cliBinary is a hardcoded ASCII slug so
+ * the quoting is paranoia, but cheap insurance.
+ *
+ * Plan 15-03 (DISC-06).
+ *
+ * @param {string} cliBinary - The provider's cliBinary field.
+ * @param {boolean} [forceRefresh=false] - Bypass cache and re-probe.
+ * @returns {boolean} True if the binary is reachable via PATH.
+ */
+function probeAvailability(cliBinary, forceRefresh) {
+  const now = Date.now();
+  const cached = _availabilityCache.get(cliBinary);
+  if (!forceRefresh && cached && (now - cached.time) < AVAILABILITY_CACHE_TTL) {
+    return cached.available;
+  }
+  const cmd = process.platform === 'win32' ? 'where' : 'which';
+  let available = false;
+  try {
+    execSync(cmd + ' ' + JSON.stringify(cliBinary), { stdio: 'pipe', timeout: 2000 });
+    available = true;
+  } catch (_) {
+    available = false;
+  }
+  _availabilityCache.set(cliBinary, { available, time: now });
+  return available;
+}
+
+/**
+ * GET /api/providers
+ *
+ * Returns the list of registered providers with their enabled flag
+ * (from registry.isEnabled) and available flag (PATH probe of
+ * cliBinary). Response shape feeds the Phase 18 Settings UI Providers
+ * section.
+ *
+ * Query params:
+ *   ?refresh=true  Bypass the 30s availability cache and re-probe.
+ *
+ * Response (200):
+ *   [{id, displayName, accentToken, enabled, available, supportsCost}]
+ *
+ * Plan 15-03 (DISC-06). Plan 18-04 added supportsCost so the frontend can
+ * disclose Codex's "cost not tracked" state with an em-dash + tooltip
+ * instead of misleading "$0.00" badges (COST-02 / COST-03).
+ */
+app.get('/api/providers', requireAuth, (req, res) => {
+  const forceRefresh = req.query.refresh === 'true';
+  const all = registry.listAll();
+  const out = all.map((p) => ({
+    id: p.id,
+    displayName: p.displayName,
+    accentToken: p.accentToken,
+    // Plan 19-02: expose cliBinary so the frontend can build the spec
+    // map (window.CWMProviderSpecs) and remove the 5 hardcoded default
+    // provider literals in app.js drop / spawn callsites.
+    cliBinary: p.cliBinary,
+    enabled: registry.isEnabled(p.id),
+    available: probeAvailability(p.cliBinary, forceRefresh),
+    // Plan 18-04 (COST-02/03): defensive call. supportsCost() is contract-
+    // required, but defaulting to true protects the frontend from a
+    // broken/misregistered provider rather than silently dropping the
+    // cost badge for Claude.
+    supportsCost: (typeof p.supportsCost === 'function') ? (p.supportsCost() !== false) : true,
+  }));
+  res.json(out);
 });
 
 /**
- * Decode a Claude projects directory name to a real filesystem path.
- * Uses filesystem-aware greedy matching to correctly handle hyphens in directory names.
+ * PUT /api/providers/:id/enabled
  *
- * Encoding rules:
- *   "C--"  at start    →  "C:\"          (drive separator)
- *   "--"   in middle   →  "\."           (dot-prefixed dir, e.g. .claude)
- *   "-"    elsewhere   →  "\" OR literal "-"  (ambiguous - resolved via fs)
+ * Toggle a provider's enabled state. Persists immediately to
+ * state.settings.providers via registry.setEnabled + store.save, then
+ * runs the appropriate lifecycle hook (init on toggle-on, dispose on
+ * toggle-off) with a 5-second timeout. Lifecycle failure is logged via
+ * console.warn but does NOT roll back the persisted state; the toggle
+ * is sticky and user retry is the recovery path.
  *
- * Examples:
- *   C--Users-Jane-Desktop-my-project
- *     → C:\Users\Jane\Desktop\my-project
- *   C--Users-Jane--claude
- *     → C:\Users\Jane\.claude
+ * Toggle-off also clears the toggled provider's per-provider entry in
+ * _discoverCache (if 15-02's per-provider Map has landed; otherwise
+ * the defensive check below is a no-op until 15-02 lands). Other
+ * providers' cache entries remain intact (DISC-05 independence).
+ *
+ * Mid-PTY safety: this handler does NOT kill running PTYs. Phase 14
+ * pty-manager already gates spawns on registry.isEnabled at spawn
+ * time, so toggle-off blocks NEW spawns but leaves running PTYs
+ * untouched.
+ *
+ * Body: {enabled: boolean}
+ *
+ * Responses:
+ *   404  Unknown provider id
+ *   400  Body missing or non-boolean enabled field
+ *   401  Missing or invalid auth (handled by requireAuth)
+ *   500  Store persistence failure
+ *   200  {id, displayName, accentToken, enabled, available}
+ *
+ * Plan 15-03 (DISC-07).
  */
-function decodeClaudePath(encoded) {
-  // ── Windows path: C--Users-Jane-foo → C:\Users\Jane\foo ──
-  const driveMatch = encoded.match(/^([A-Z])--(.*)/);
-  if (driveMatch) {
-    const drive = driveMatch[1] + ':\\';
-    const rest = driveMatch[2];
-    if (!rest) return drive;
-
-    // Split on '--' to handle dot-prefixed dirs (Jane--claude → Jane\.claude)
-    const majorParts = rest.split('--');
-    let resolved = drive;
-
-    for (let i = 0; i < majorParts.length; i++) {
-      const part = majorParts[i];
-      const dotPrefix = i > 0 ? '.' : '';
-      const tokens = part.split('-').filter(t => t.length > 0);
-
-      if (tokens.length === 0) continue;
-
-      // Dot-prefixed segments (after --) are a single directory name
-      if (dotPrefix) {
-        resolved = path.join(resolved, '.' + tokens.join('-'));
-        continue;
-      }
-
-      resolved = greedyFsWalk(resolved, tokens);
-    }
-
-    return resolved;
+app.put('/api/providers/:id/enabled', requireAuth, async (req, res) => {
+  const id = req.params.id;
+  const provider = registry.getProvider(id);
+  if (!provider) {
+    return res.status(404).json({ error: 'Unknown provider: ' + id });
   }
 
-  // ── Linux/macOS absolute path: -home-vivi-my-project → /home/vivi/my-project ──
-  // Claude encodes the leading '/' as a leading '-', and every '/' as '-'.
-  if (encoded.startsWith('-')) {
-    const tokens = encoded.slice(1).split('-').filter(t => t.length > 0);
-    return greedyFsWalk('/', tokens);
+  const body = req.body || {};
+  if (typeof body.enabled !== 'boolean') {
+    return res.status(400).json({ error: 'Body must include enabled: boolean' });
   }
+  const enabled = body.enabled;
+  const wasEnabled = registry.isEnabled(id);
 
-  // Unknown format - return as-is
-  return encoded;
-}
-
-/**
- * Walk the filesystem greedily, resolving ambiguous hyphens.
- * Claude encodes both path separators AND spaces as '-', so "my-project"
- * could be one dir or two. We try the longest match first.
- */
-function greedyFsWalk(root, tokens) {
-  let resolved = root;
-  let idx = 0;
-
-  while (idx < tokens.length) {
-    let matched = false;
-
-    // Try longest slice first to prefer "claude-workspace-manager" over "claude"+"workspace"+"manager"
-    for (let len = tokens.length - idx; len > 1; len--) {
-      const slice = tokens.slice(idx, idx + len);
-      // Try hyphen-joined, underscore-joined, and space-joined (Claude encodes
-      // path separators, underscores, and spaces as dashes)
-      const candidates = [slice.join('-'), slice.join('_'), slice.join(' ')];
-      for (const candidate of candidates) {
-        const candidatePath = path.join(resolved, candidate);
-        try {
-          if (fs.existsSync(candidatePath)) {
-            resolved = candidatePath;
-            idx += len;
-            matched = true;
-            break;
-          }
-        } catch (_) { /* skip */ }
-      }
-      if (matched) break;
-    }
-
-    if (!matched) {
-      // Single token - treat as its own directory segment
-      resolved = path.join(resolved, tokens[idx]);
-      idx++;
-    }
-  }
-
-  return resolved;
-}
-
-/**
- * Read the original path from a jsonl file's cwd field.
- * This contains the full path with Chinese characters, unlike the encoded directory name.
- * Only reads the first 4KB to avoid loading large files into memory.
- *
- * @param {string} projectDir - Absolute path to the project dir
- * @returns {string|null} The original path from cwd field, or null if not found
- */
-function getOriginalPathFromJsonl(projectDir) {
+  // Persist FIRST. The toggle is sticky; if lifecycle hooks fail the
+  // persisted state still reflects the user's intent and the user can
+  // retry. setEnabled also writes-through to store.state.settings.providers
+  // (see src/providers/index.js); save() writes that to disk.
+  registry.setEnabled(id, enabled);
   try {
-    const files = fs.readdirSync(projectDir);
-    // Find the first .jsonl file (skip subdirectories)
-    const jsonlFile = files.find(f => {
-      if (!f.endsWith('.jsonl')) return false;
-      try {
-        return !fs.statSync(path.join(projectDir, f)).isDirectory();
-      } catch (_) {
-        return false;
-      }
+    getStore().save();
+  } catch (err) {
+    return res.status(500).json({
+      error: 'Failed to persist toggle: ' + (err && err.message ? err.message : err),
     });
-    if (!jsonlFile) return null;
+  }
 
-    const jsonlPath = path.join(projectDir, jsonlFile);
-
-    // Only read first 4KB to find cwd field (avoids loading large files)
-    const fd = fs.openSync(jsonlPath, 'r');
-    const buffer = Buffer.alloc(4096);
-    let content;
+  // Lifecycle hooks. Best-effort with a 5s timeout via Promise.race so
+  // a hung init/dispose cannot block the response indefinitely. Failure
+  // is logged but does NOT roll back the persisted state.
+  if (enabled && !wasEnabled) {
     try {
-      const bytesRead = fs.readSync(fd, buffer, 0, 4096, 0);
-      content = buffer.toString('utf-8', 0, bytesRead);
-    } finally {
-      fs.closeSync(fd);
+      await Promise.race([
+        provider.init(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('init timeout')), 5000)),
+      ]);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn('[providers] init ' + id + ' failed: ' + (err && err.message ? err.message : err));
     }
-
-    // Parse first 3 lines to find cwd field
-    const lines = content.split('\n').slice(0, 3);
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const record = JSON.parse(line);
-        if (record.cwd && typeof record.cwd === 'string') {
-          return record.cwd;
-        }
-      } catch (_) {
-        // Skip invalid JSON lines
-        continue;
-      }
+  } else if (!enabled && wasEnabled) {
+    try {
+      await Promise.race([
+        provider.dispose(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('dispose timeout')), 5000)),
+      ]);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn('[providers] dispose ' + id + ' failed: ' + (err && err.message ? err.message : err));
     }
-  } catch (_) {
-    // Silently fail and return null
-  }
-  return null;
-}
-
-/**
- * Resolve the real filesystem path for a Claude projects directory.
- * Tries sources in order of reliability:
- * 1. sessions-index.json (reliable on all platforms)
- * 2. jsonl file's cwd field (contains original Chinese path)
- * 3. decodeClaudePath (legacy fallback)
- *
- * @param {string} projectDir - Absolute path to the project dir under ~/.claude/projects/
- * @param {string} encodedName - The encoded directory name (e.g. "-Users-jane-project")
- * @returns {string} The resolved real filesystem path
- */
-function resolveProjectPath(projectDir, encodedName) {
-  try {
-    // 1. Try sessions-index.json first
-    const indexPath = path.join(projectDir, 'sessions-index.json');
-    if (fs.existsSync(indexPath)) {
-      const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
-      // Newer format has originalPath at top level
-      if (index.originalPath) return index.originalPath;
-      // Older format only has projectPath inside entries
-      if (index.entries && index.entries.length > 0 && index.entries[0].projectPath) {
-        return index.entries[0].projectPath;
-      }
-    }
-  } catch (_) {}
-
-  // 2. Try to read from jsonl file's cwd field (for Chinese paths)
-  const jsonlPath = getOriginalPathFromJsonl(projectDir);
-  if (jsonlPath) return jsonlPath;
-
-  // 3. Fall back to decoding the directory name
-  return decodeClaudePath(encodedName);
-}
-
-/**
- * Regex to match CJK characters (Chinese, Japanese, Korean).
- * Covers: Hiragana, Katakana, CJK Extension A, CJK Unified Ideographs,
- * Hangul Syllables, and Fullwidth/Halfwidth forms.
- */
-const CJK_REGEX = /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uFF00-\uFFEF]/;
-
-/**
- * Extract a readable display name from an encoded directory name.
- * When realPath contains CJK characters (from jsonl cwd field), use it directly.
- * Otherwise, fall back to extracting from realPath or showing drive info.
- *
- * @param {string} encodedName - The encoded directory name (e.g. "D--Projects-CU------")
- * @param {string} realPath - The decoded path from resolveProjectPath
- * @returns {string} A human-readable display name
- */
-function getProjectDisplayName(encodedName, realPath) {
-  // If realPath contains CJK characters, it came from jsonl cwd - use it directly
-  if (realPath && CJK_REGEX.test(realPath)) {
-    const parts = realPath.split(/[\\/]/).filter(Boolean);
-    return parts.length > 0 ? parts[parts.length - 1] : encodedName;
-  }
-
-  // Check if the encoded name has failed CJK encoding indicators
-  // Claude Code replaces CJK characters with "-" during encoding
-  // This creates long sequences of "-" in the encoded name (e.g., "CU------" where 6 dashes = 3 CJK chars)
-  const longDashSequence = encodedName.match(/-{3,}/);
-  if (longDashSequence) {
-    // Extract drive letter and the rest (supports A-Z and a-z)
-    const driveMatch = encodedName.match(/^([A-Za-z])--(.*)/);
-    if (driveMatch) {
-      const drive = driveMatch[1];
-      const rest = driveMatch[2];
-      // Try to extract meaningful parts (non-dash sequences)
-      const parts = rest.split('-').filter(p => p.length > 0);
-      // Take the last meaningful part as project name
-      const name = parts.length > 0 ? parts[parts.length - 1] : encodedName;
-      return `[${drive}:] ${name}`;
+    // Invalidate THIS provider's discover cache entry. Other providers'
+    // entries remain intact (DISC-05 independence). The defensive check
+    // tolerates BOTH the pre-15-02 shape (scalar _discoverCache = null
+    // with no .delete) AND the post-15-02 shape (per-provider Map with
+    // .delete). Once 15-02 lands the second branch becomes the active
+    // path; until then this is a no-op.
+    if (typeof _discoverCache !== 'undefined' &&
+        _discoverCache &&
+        typeof _discoverCache.delete === 'function') {
+      _discoverCache.delete(id);
     }
   }
 
-  // Default: extract the last path component from realPath
-  if (realPath) {
-    const parts = realPath.split(/[\\/]/).filter(Boolean);
-    return parts.length > 0 ? parts[parts.length - 1] : encodedName;
-  }
+  // Return the updated tile shape so the client can refresh its UI in
+  // a single round-trip. `available` re-probes (cached) so a freshly
+  // toggled-on provider whose binary was just installed shows the
+  // up-to-date PATH probe result.
+  res.json({
+    id: provider.id,
+    displayName: provider.displayName,
+    accentToken: provider.accentToken,
+    enabled,
+    available: probeAvailability(provider.cliBinary, false),
+  });
+});
 
-  return encodedName;
-}
-
-/**
- * Check if an encoded directory name likely contains CJK characters that were
- * replaced with dashes during encoding.
- * Returns true if the name contains long sequences of consecutive dashes.
- *
- * @param {string} encodedName - The encoded directory name
- * @returns {boolean} True if encoding likely replaced CJK characters
- */
-function isLikelyFailedCJKDecode(encodedName) {
-  if (!encodedName) return false;
-  // Long sequences of dashes (3 or more) indicate CJK chars were replaced
-  return /-{3,}/.test(encodedName);
-}
 
 // ──────────────────────────────────────────────────────────
 //  Session Auto-Title
@@ -2472,7 +2889,7 @@ app.post('/api/search-conversations', requireAuth, async (req, res) => {
  */
 app.get('/api/keys/anthropic', requireAuth, (req, res) => {
   const store = getStore();
-  const key = (store.getState().settings || {}).anthropicApiKey || '';
+  const key = (store.state.settings || {}).anthropicApiKey || '';
   if (!key) return res.json({ configured: false, masked: null });
   const masked = '...' + key.slice(-8);
   return res.json({ configured: true, masked });
@@ -2508,7 +2925,7 @@ app.post('/api/ai/punctuate', requireAuth, async (req, res) => {
   }
 
   const store = getStore();
-  const apiKey = (store.getState().settings || {}).anthropicApiKey || '';
+  const apiKey = (store.state.settings || {}).anthropicApiKey || '';
   if (!apiKey) {
     return res.status(400).json({ error: 'No Anthropic API key configured' });
   }
@@ -2560,38 +2977,44 @@ app.post('/api/ai/find-session', requireAuth, async (req, res) => {
   }
 
   const store = getStore();
-  const apiKey = (store.getState().settings || {}).anthropicApiKey || '';
+  const apiKey = (store.state.settings || {}).anthropicApiKey || '';
 
   // Gather all metadata
   const workspaces = store.getAllWorkspacesList();
   const sessions = store.getAllSessionsList();
 
-  // Discover projects from Claude's local data
-  const claudeProjectsDir = path.join(os.homedir(), '.claude', 'projects');
+  // Plan 15-02 (DISC-01): dispatch the discovery scan through the provider
+  // registry instead of walking ~/.claude/projects/ inline. The dispatch
+  // re-uses groupProviderSessionsForUI so the per-project accordion shape
+  // is identical to what GET /api/discover produces. Provider failure is
+  // isolated (one failing provider does not poison other providers'
+  // contributions). Downstream consumers (enrichMatch and the keyword
+  // fallback below) read `encodedName`, `name`, `path`, `sessionCount`,
+  // `lastActive`, `sessionTitles`; all are preserved. `provider` is added
+  // as a forward-compat field surfaced into the LLM prompt metadata.
+  const enabledForFindSession = registry.listEnabled();
   let discoveredProjects = [];
-  if (fs.existsSync(claudeProjectsDir)) {
+  for (const findSessionProvider of enabledForFindSession) {
+    let providerSessions;
     try {
-      const dirs = fs.readdirSync(claudeProjectsDir, { withFileTypes: true })
-        .filter(d => d.isDirectory());
-      discoveredProjects = dirs.map(d => {
-        const projectDir = path.join(claudeProjectsDir, d.name);
-        const realPath = resolveProjectPath(projectDir, d.name);
-        const name = getProjectDisplayName(d.name, realPath);
-        let sessionCount = 0;
-        let lastActive = null;
-        try {
-          const files = fs.readdirSync(projectDir).filter(f => f.endsWith('.jsonl'));
-          sessionCount = files.length;
-          for (const f of files) {
-            try {
-              const stat = fs.statSync(path.join(projectDir, f));
-              if (!lastActive || stat.mtime > new Date(lastActive)) lastActive = stat.mtime;
-            } catch (_) {}
-          }
-        } catch (_) {}
-        return { encodedName: d.name, name, path: realPath, sessionCount, lastActive };
+      providerSessions = await findSessionProvider.discover({ forceRefresh: false });
+    } catch (err) {
+      console.error('[find-session] provider ' + findSessionProvider.id + ' failed: ' + (err && err.message ? err.message : err));
+      continue;
+    }
+    if (!Array.isArray(providerSessions)) continue;
+    const grouped = groupProviderSessionsForUI(providerSessions, findSessionProvider);
+    for (const g of grouped) {
+      discoveredProjects.push({
+        provider: findSessionProvider.id,
+        encodedName: g.encodedName,
+        name: g.displayName,
+        path: g.realPath,
+        sessionCount: g.sessionCount,
+        lastActive: g.lastActive,
+        sessionTitles: g.sessions.map((s) => s.title).filter(Boolean),
       });
-    } catch (_) {}
+    }
   }
 
   // Build compact metadata for AI matching
@@ -2605,8 +3028,13 @@ app.post('/api/ai/find-session', requireAuth, async (req, res) => {
       status: s.status, lastActive: s.lastActive, createdAt: s.createdAt
     })),
     discoveredProjects: discoveredProjects.map(p => ({
+      // Plan 15-02 (DISC-01): provider is forward-compat metadata for
+      // the LLM; the prompt does not require the LLM to use it, but
+      // including it lets future-aware prompts disambiguate by provider.
+      provider: p.provider,
       encodedName: p.encodedName, name: p.name, path: p.path,
-      sessionCount: p.sessionCount, lastActive: p.lastActive
+      sessionCount: p.sessionCount, lastActive: p.lastActive,
+      sessionTitles: p.sessionTitles
     }))
   };
 
@@ -2670,9 +3098,9 @@ app.post('/api/ai/find-session', requireAuth, async (req, res) => {
       if (score > 0.2) scored.push({ type: 'session', id: s.id, confidence: score, summary: 'Matched by name, topic, or path' });
     }
     for (const p of discoveredProjects) {
-      const text = `${p.name} ${p.path}`.toLowerCase();
+      const text = `${p.name} ${p.path} ${(p.sessionTitles || []).join(' ')}`.toLowerCase();
       const score = terms.filter(t => text.includes(t)).length / terms.length;
-      if (score > 0.2) scored.push({ type: 'project', id: p.encodedName, confidence: score, summary: 'Matched by project name or path' });
+      if (score > 0.2) scored.push({ type: 'project', id: p.encodedName, confidence: score, summary: 'Matched by project name, path, or session title' });
     }
 
     scored.sort((a, b) => b.confidence - a.confidence);
@@ -2780,82 +3208,6 @@ const _costCache = new Map();
 const COST_CACHE_TTL = 60000; // 60 seconds
 
 /**
- * Find a JSONL file for a given Claude session UUID by scanning
- * all project directories under ~/.claude/projects/.
- * @param {string} claudeSessionId - The Claude session UUID
- * @returns {string|null} Full path to the .jsonl file, or null if not found
- */
-function findJsonlFile(claudeSessionId) {
-  const claudeProjectsDir = path.join(os.homedir(), '.claude', 'projects');
-  if (!fs.existsSync(claudeProjectsDir)) return null;
-
-  try {
-    const projectDirs = fs.readdirSync(claudeProjectsDir, { withFileTypes: true })
-      .filter(d => d.isDirectory());
-
-    for (const dir of projectDirs) {
-      const candidate = path.join(claudeProjectsDir, dir.name, claudeSessionId + '.jsonl');
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-  } catch (_) {}
-  return null;
-}
-
-/**
- * Find JSONL files by matching a working directory to Claude project directories.
- * Used as a fallback when resumeSessionId is not set (e.g. discovered/imported sessions).
- * Returns the most recent JSONL file path, or null.
- * @param {string} workingDir - The session's working directory
- * @returns {{jsonlPath: string, claudeSessionId: string}|null}
- */
-function findJsonlByWorkingDir(workingDir) {
-  if (!workingDir) return null;
-  const claudeProjectsDir = path.join(os.homedir(), '.claude', 'projects');
-  if (!fs.existsSync(claudeProjectsDir)) return null;
-
-  try {
-    const projectDirs = fs.readdirSync(claudeProjectsDir, { withFileTypes: true })
-      .filter(d => d.isDirectory());
-
-    // Normalize the working dir for comparison (case-insensitive, unified separators)
-    const normalizedWorkDir = workingDir.replace(/[/\\]/g, path.sep).replace(/[/\\]$/, '').toLowerCase();
-
-    for (const dir of projectDirs) {
-      // Use resolveProjectPath which prefers sessions-index.json (reliable),
-      // falling back to decodeClaudePath for legacy directories
-      const projPath = path.join(claudeProjectsDir, dir.name);
-      const resolvedPath = resolveProjectPath(projPath, dir.name);
-      const normalizedResolved = resolvedPath.replace(/[/\\]/g, path.sep).replace(/[/\\]$/, '').toLowerCase();
-
-      if (normalizedResolved === normalizedWorkDir) {
-        // Found matching project directory, get the most recent JSONL
-        const jsonls = fs.readdirSync(projPath)
-          .filter(f => f.endsWith('.jsonl'))
-          .map(f => {
-            try {
-              const stat = fs.statSync(path.join(projPath, f));
-              return { name: f, mtime: stat.mtimeMs };
-            } catch { return null; }
-          })
-          .filter(Boolean)
-          .sort((a, b) => b.mtime - a.mtime);
-
-        if (jsonls.length > 0) {
-          const claudeSessionId = jsonls[0].name.replace('.jsonl', '');
-          return {
-            jsonlPath: path.join(projPath, jsonls[0].name),
-            claudeSessionId,
-          };
-        }
-      }
-    }
-  } catch (_) {}
-  return null;
-}
-
-/**
  * Resolve the Claude CLI binary path. Tries the bare command first,
  * then checks common installation paths across platforms.
  * Caches the result after first successful resolution.
@@ -2870,7 +3222,10 @@ function resolveClaudeCli() {
     execSync(process.platform === 'win32' ? 'where claude' : 'which claude', {
       stdio: 'pipe', timeout: 5000,
     });
-    _cachedClaudePath = 'claude';
+    // Plan 15-01: PATH-resolved bare-command form. Use the Claude provider's
+    // canonical cliBinary so the value is sourced from the provider object
+    // rather than a duplicated literal here.
+    _cachedClaudePath = claudeProvider.cliBinary;
     return _cachedClaudePath;
   } catch (_) {}
 
@@ -2879,15 +3234,15 @@ function resolveClaudeCli() {
   const candidates = process.platform === 'win32' ? [
     path.join(home, '.claude', 'local', 'claude.exe'),
     path.join(home, 'AppData', 'Roaming', 'npm', 'claude.cmd'),
-    path.join(home, 'AppData', 'Roaming', 'npm', 'claude'),
-    path.join(home, '.npm-global', 'bin', 'claude'),
+    path.join(home, 'AppData', 'Roaming', 'npm', 'claude'), // gsd:provider-literal-allowed (Claude CLI install probe; binary name literal belongs to claudeProvider.cliBinary)
+    path.join(home, '.npm-global', 'bin', 'claude'), // gsd:provider-literal-allowed (Claude CLI install probe; binary name literal belongs to claudeProvider.cliBinary)
     path.join(home, 'scoop', 'shims', 'claude.cmd'),
   ] : [
-    path.join(home, '.claude', 'local', 'claude'),
+    path.join(home, '.claude', 'local', 'claude'), // gsd:provider-literal-allowed (Claude CLI install probe; binary name literal belongs to claudeProvider.cliBinary)
     '/usr/local/bin/claude',
-    path.join(home, '.npm-global', 'bin', 'claude'),
+    path.join(home, '.npm-global', 'bin', 'claude'), // gsd:provider-literal-allowed (Claude CLI install probe; binary name literal belongs to claudeProvider.cliBinary)
     '/opt/homebrew/bin/claude',
-    path.join(home, '.local', 'bin', 'claude'),
+    path.join(home, '.local', 'bin', 'claude'), // gsd:provider-literal-allowed (Claude CLI install probe; binary name literal belongs to claudeProvider.cliBinary)
   ];
 
   for (const candidate of candidates) {
@@ -3030,13 +3385,17 @@ app.get('/api/sessions/:id/cost', requireAuth, (req, res) => {
   const store = getStore();
   const session = store.getSession(req.params.id);
 
+  // Plan 15-01 (DISC-03): dispatch through provider abstraction. Reused
+  // across primary, workingDir-fallback, and last-resort lookups below.
+  const provider = getProviderForSession(session);
+
   let resumeSessionId = (session && session.resumeSessionId) || null;
-  let jsonlPath = resumeSessionId ? findJsonlFile(resumeSessionId) : null;
+  let jsonlPath = (resumeSessionId && provider) ? provider.findArtifactPath(resumeSessionId) : null;
 
   // Fallback: if no JSONL found by resumeSessionId, try matching by workingDir.
   // This handles discovered/imported sessions that don't have resumeSessionId set.
   if (!jsonlPath && session && session.workingDir) {
-    const fallback = findJsonlByWorkingDir(session.workingDir);
+    const fallback = provider ? provider.findArtifactByWorkingDir(session.workingDir) : null;
     if (fallback) {
       jsonlPath = fallback.jsonlPath;
       // Backfill the resumeSessionId so future lookups are fast
@@ -3049,7 +3408,7 @@ app.get('/api/sessions/:id/cost', requireAuth, (req, res) => {
 
   // Last resort: try the Myrlin session ID directly (unlikely to match, but try)
   if (!jsonlPath && !resumeSessionId) {
-    jsonlPath = findJsonlFile(req.params.id);
+    jsonlPath = provider ? provider.findArtifactPath(req.params.id) : null;
     resumeSessionId = req.params.id;
   }
 
@@ -3121,7 +3480,9 @@ app.get('/api/cost/batch', requireAuth, async (req, res) => {
       for (const session of sessions) {
         const resumeSessionId = session.resumeSessionId;
         if (!resumeSessionId) continue;
-        const jsonlPath = findJsonlFile(resumeSessionId);
+        // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+        const provider = getProviderForSession(session);
+        const jsonlPath = provider ? provider.findArtifactPath(resumeSessionId) : null;
         if (!jsonlPath) continue;
 
         try {
@@ -3195,7 +3556,9 @@ app.get('/api/quota-overview', requireAuth, async (req, res) => {
         const resumeSessionId = session.resumeSessionId;
         if (!resumeSessionId) continue;
 
-        const jsonlPath = findJsonlFile(resumeSessionId);
+        // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+        const provider = getProviderForSession(session);
+        const jsonlPath = provider ? provider.findArtifactPath(resumeSessionId) : null;
         if (!jsonlPath) continue;
 
         try {
@@ -3311,7 +3674,9 @@ app.get('/api/workspaces/:id/cost', requireAuth, async (req, res) => {
     const resumeSessionId = session.resumeSessionId;
     if (!resumeSessionId) continue;
 
-    const jsonlPath = findJsonlFile(resumeSessionId);
+    // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+    const provider = getProviderForSession(session);
+    const jsonlPath = provider ? provider.findArtifactPath(resumeSessionId) : null;
     if (!jsonlPath) continue;
 
     try {
@@ -3435,7 +3800,9 @@ app.get('/api/workspaces/:id/analytics', requireAuth, (req, res) => {
       const resumeSessionId = s.resumeSessionId;
       if (!resumeSessionId) continue;
 
-      const jsonlPath = findJsonlFile(resumeSessionId);
+      // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+      const provider = getProviderForSession(s);
+      const jsonlPath = provider ? provider.findArtifactPath(resumeSessionId) : null;
       if (!jsonlPath) continue;
 
       try {
@@ -3524,7 +3891,9 @@ app.get('/api/cost/dashboard', requireAuth, async (req, res) => {
       for (const session of sessions) {
         const resumeSessionId = session.resumeSessionId;
         if (!resumeSessionId) continue;
-        const jsonlPath = findJsonlFile(resumeSessionId);
+        // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+        const provider = getProviderForSession(session);
+        const jsonlPath = provider ? provider.findArtifactPath(resumeSessionId) : null;
         if (!jsonlPath) continue;
 
         try {
@@ -3645,6 +4014,10 @@ app.get('/api/cost/dashboard', requireAuth, async (req, res) => {
         name: session.name || session.id.substring(0, 12),
         workspaceId: workspace.id,
         workspaceName: workspace.name,
+        // Plan 18-04 (COST-02/03): forward the session's provider so the
+        // dashboard table can render an em-dash for cost-unsupported
+        // providers instead of an inaccurate '$0.00'.
+        provider: session.provider || 'claude', // gsd:provider-literal-allowed
         cost: Math.round(sessionCost * 1000) / 1000,
         messageCount: costData.messageCount || 0,
         model: primaryModel,
@@ -3830,8 +4203,11 @@ app.get('/api/sessions/:id/export-context', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'No Claude session ID available' });
   }
 
-  // Find the JSONL file using the shared helper
-  const jsonlPath = findJsonlFile(claudeSessionId);
+  // Plan 15-01 (DISC-03): dispatch through provider abstraction. Falls back
+  // to claudeProvider when req.params.id is a direct Claude UUID (no store
+  // session record), preserving the route's pre-Phase-15 behavior.
+  const provider = getProviderForSession(session) || claudeProvider;
+  const jsonlPath = provider.findArtifactPath(claudeSessionId);
 
   if (!jsonlPath) {
     // No JSONL file found - return basic info from store session data
@@ -4132,7 +4508,9 @@ app.post('/api/sessions/:id/extract-tasks', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'No Claude session ID available' });
   }
 
-  const jsonlPath = findJsonlFile(claudeSessionId);
+  // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+  const provider = getProviderForSession(session) || claudeProvider;
+  const jsonlPath = provider.findArtifactPath(claudeSessionId);
   if (!jsonlPath) {
     return res.status(404).json({ error: 'No conversation data found. This session may not have an active Claude conversation yet. Start Claude in this terminal first, or try a discovered session.' });
   }
@@ -4460,7 +4838,7 @@ app.post('/api/sessions/:id/spinoff-batch', requireAuth, async (req, res) => {
           workspaceId,
           name: sessionName,
           workingDir: worktreePath,
-          command: 'claude',
+          command: 'claude', // gsd:provider-literal-allowed (worktree-task default command; v1.1 back-compat; revisit when worktree-task supports multi-provider)
           model: t.model || undefined,
         });
 
@@ -4548,8 +4926,9 @@ app.post('/api/sessions/:id/refocus', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Session has no valid working directory' });
   }
 
-  // Find the JSONL conversation file
-  const jsonlPath = findJsonlFile(claudeSessionId);
+  // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+  const provider = getProviderForSession(session);
+  const jsonlPath = provider ? provider.findArtifactPath(claudeSessionId) : null;
   if (!jsonlPath) {
     return res.status(404).json({ error: 'No conversation data found. This session may not have an active Claude conversation yet. Start Claude in this terminal first, or try a discovered session.' });
   }
@@ -4896,7 +5275,11 @@ app.get('/api/sessions/:id/subagents', requireAuth, (req, res) => {
     });
   }
 
-  const jsonlPath = findJsonlFile(resumeSessionId);
+  // Plan 15-01 (DISC-03): dispatch through provider abstraction. Falls back
+  // to claudeProvider when req.params.id is a direct Claude UUID with no
+  // store session record (preserves pre-Phase-15 behavior).
+  const provider = getProviderForSession(session) || claudeProvider;
+  const jsonlPath = provider.findArtifactPath(resumeSessionId);
   if (!jsonlPath) {
     return res.json({
       sessionId: req.params.id,
@@ -5060,7 +5443,9 @@ app.post('/api/sessions/:id/summarize', requireAuth, (req, res) => {
   if (!session) return res.status(404).json({ error: 'Session not found' });
 
   const resumeSessionId = session.resumeSessionId || req.params.id;
-  const jsonlPath = findJsonlFile(resumeSessionId);
+  // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+  const provider = getProviderForSession(session);
+  const jsonlPath = provider ? provider.findArtifactPath(resumeSessionId) : null;
 
   if (!jsonlPath) {
     return res.json({ summary: null, message: 'No JSONL data found' });
@@ -5198,8 +5583,9 @@ app.post('/api/templates', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Template name must be 200 characters or fewer.' });
   }
 
-  // Validate fields that flow into shell commands
-  const safeCommand = command ? sanitizeCommand(command) : 'claude';
+  // Validate fields that flow into shell commands. Default v1.1 back-compat:
+  // claudeProvider.cliBinary (Plan 15-01 replaced the bare provider-name literal).
+  const safeCommand = command ? sanitizeCommand(command) : claudeProvider.cliBinary;
   if (command && !safeCommand) {
     return res.status(400).json({ error: 'Invalid command. Must not contain shell metacharacters.' });
   }
@@ -5368,6 +5754,7 @@ const GLOBAL_EVENT_TYPES = new Set([
   'group:deleted',
   'workspaces:reordered',
   'workspace:created',
+  'discover:refreshed', // Plan 22-03: fs.watch -> broadcast to all SSE clients
 ]);
 
 /**
@@ -6232,7 +6619,7 @@ app.post('/api/worktree-tasks', requireAuth, async (req, res) => {
       workspaceId,
       name: sessionName,
       workingDir: worktreePath,
-      command: 'claude',
+      command: 'claude', // gsd:provider-literal-allowed (worktree-session default command; v1.1 back-compat; revisit when worktree-session supports multi-provider)
       model: model || undefined,
       initialPrompt: safePrompt,
       flags: safeFlags,
@@ -7128,116 +7515,12 @@ app.post('/api/tunnel/named/stop', requireAuth, (req, res) => {
 // ──────────────────────────────────────────────────────────
 //  SESSION SEARCH (full-text across all JSONL files)
 // ──────────────────────────────────────────────────────────
-
-// ─── Search File List Cache (30s TTL) ──────────────────────
-let _searchFileCache = null;
-let _searchFileCacheTime = 0;
-const SEARCH_FILE_CACHE_TTL = 30000; // 30 seconds
-
-/**
- * Build a list of all JSONL session files under ~/.claude/projects/.
- * Returns an array of { filePath, sessionId, projectDir, encodedName, realPath, projectName }.
- * Cached in memory for 30 seconds.
- */
-function getSearchableFiles() {
-  const now = Date.now();
-  if (_searchFileCache && (now - _searchFileCacheTime) < SEARCH_FILE_CACHE_TTL) {
-    return _searchFileCache;
-  }
-
-  const claudeDir = path.join(os.homedir(), '.claude', 'projects');
-  if (!fs.existsSync(claudeDir)) {
-    _searchFileCache = [];
-    _searchFileCacheTime = now;
-    return _searchFileCache;
-  }
-
-  const files = [];
-  try {
-    const entries = fs.readdirSync(claudeDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-
-      const projectDir = path.join(claudeDir, entry.name);
-      const realPath = resolveProjectPath(projectDir, entry.name);
-      const projectName = getProjectDisplayName(entry.name, realPath);
-
-      try {
-        const dirFiles = fs.readdirSync(projectDir).filter(f => f.endsWith('.jsonl'));
-        for (const f of dirFiles) {
-          files.push({
-            filePath: path.join(projectDir, f),
-            sessionId: f.replace('.jsonl', ''),
-            projectDir,
-            encodedName: entry.name,
-            realPath,
-            projectName,
-          });
-        }
-      } catch (_) {
-        // Skip directories that can't be read
-      }
-    }
-  } catch (_) {
-    // If the top-level read fails, return empty
-  }
-
-  _searchFileCache = files;
-  _searchFileCacheTime = now;
-  return files;
-}
-
-/**
- * Extract a session name from the first user or assistant message content
- * in a JSONL file (first 50 chars), or fall back to the session UUID.
- * @param {string} filePath - Path to the .jsonl file
- * @param {string} sessionId - Fallback UUID
- * @returns {string} A human-readable session name
- */
-function extractSessionName(filePath, sessionId) {
-  try {
-    // Read just the first 10KB to find the first meaningful message
-    const fd = fs.openSync(filePath, 'r');
-    const headSize = Math.min(10 * 1024, fs.fstatSync(fd).size);
-    const buf = Buffer.alloc(headSize);
-    fs.readSync(fd, buf, 0, headSize, 0);
-    fs.closeSync(fd);
-
-    const lines = buf.toString('utf-8').split('\n').filter(l => l.trim());
-    for (const line of lines) {
-      try {
-        const entry = JSON.parse(line);
-        const inner = entry.message || entry;
-        const role = entry.type || inner.role;
-        if (role !== 'user' && role !== 'human' && role !== 'assistant') continue;
-
-        const c = inner.content;
-        let text = '';
-        if (typeof c === 'string') {
-          text = c;
-        } else if (Array.isArray(c)) {
-          const textBlocks = c.filter(b => b.type === 'text' && b.text);
-          text = textBlocks.map(b => b.text).join(' ');
-        }
-        // Skip system-generated and very short messages
-        if (!text || text.length < 5) continue;
-        if (text.startsWith('<') && text.includes('system-reminder')) continue;
-
-        // Clean up and truncate to 50 chars
-        text = text.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
-        if (text.length > 50) {
-          text = text.substring(0, 50).replace(/\s+\S*$/, '') + '...';
-        }
-        return text;
-      } catch (_) {
-        // Skip unparseable lines
-      }
-    }
-  } catch (_) {
-    // Fall through to UUID
-  }
-  return sessionId;
-}
+//
+// Plan 16-01 (SRCH-01..04, SRCH-06): the file-list cache and the JSONL read
+// loop that used to live inline here MOVED into src/providers/claude/search.js
+// as module-scoped private state. The GET /api/search route below is now a
+// per-provider Promise.allSettled dispatcher; see the route handler further
+// down for the dispatch + merge logic.
 
 // ── Files API ──────────────────────────────────────────────────────────────
 const fileManager = require('./file-manager');
@@ -7333,142 +7616,176 @@ app.post('/api/files/save', requireAuth, async (req, res) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ─── Search Dispatcher Constants (Plan 16-01, SRCH-04) ───────────────────────
+//
+// The 5000ms total budget is preserved verbatim from v1.1. With one enabled
+// provider (Claude only, the default for existing users) the per-provider
+// budget equals the full 5000ms so latency parity holds. With two providers
+// enabled the budget splits as floor(5000/2) = 2500ms each.
+const SEARCH_TOTAL_BUDGET_MS = 5000;
+// The race timer fires at perProviderBudget + GRACE; the provider's own
+// self-check (Date.now() - startTime > timeBudgetMs) is the primary timeout
+// mechanism, the race is the second-line defense for a runaway provider.
+const SEARCH_TIMEOUT_GRACE_MS = 100;
+
+/**
+ * Race a provider's search against a hard timeout. The provider's own loop
+ * already self-checks against timeBudgetMs and returns timedOut: true on
+ * exceed; the race timer is the second-line defense for a runaway provider
+ * (e.g. one that synchronously blocks past its budget). The timer is
+ * registered with .unref() so it cannot pin the event loop, and is cleared
+ * in the resolve handler so memory stays bounded across burst requests.
+ *
+ * @param {Object} provider - Registry-resolved provider object (must have id and search()).
+ * @param {string} query - Trimmed query string.
+ * @param {number} limit - Result count cap.
+ * @param {number} timeBudgetMs - Per-provider self-check budget (passed through).
+ * @param {number} graceMs - Extra time before the race resolves with __timedOut.
+ * @returns {Promise<{results: Array, timedOut: boolean, searchedFiles: number}|{__timedOut: true, providerId: string}>}
+ */
+function racedSearch(provider, query, limit, timeBudgetMs, graceMs) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(
+      () => resolve({ __timedOut: true, providerId: provider.id }),
+      timeBudgetMs + graceMs
+    );
+    // Do not pin the event loop on this timer; it must not block process exit.
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([
+    Promise.resolve().then(() => provider.search({ query, limit, timeBudgetMs })),
+    timeout,
+  ]).then((value) => {
+    clearTimeout(timer);
+    return value;
+  });
+}
+
 /**
  * GET /api/search?q=<query>&limit=20
- * Full-text search across all Claude Code JSONL session files.
- * Searches the message.content field (both string and array forms) case-insensitively.
- * Returns matches with ~200 char snippets, sorted by timestamp descending.
- * Protected by auth. Enforces a 5-second timeout, returning partial results if exceeded.
+ *
+ * v1.2 dispatcher (Plan 16-01): calls every enabled provider's .search() in
+ * parallel via Promise.allSettled, merges results sorted by descending
+ * timestamp, slices to limit, and returns {partial, timedOutProviders}
+ * alongside the legacy fields. Each result carries its provider field
+ * (set by the provider, not re-tagged at the dispatcher).
+ *
+ * Auth-protected. Total budget preserved at SEARCH_TOTAL_BUDGET_MS (5000ms);
+ * per-provider budget is floor(TOTAL / enabled.length) so Claude-only callers
+ * (the v1.2 default for existing users) receive the full 5000ms and stay
+ * within the +/-5% latency-parity acceptance criterion.
+ *
+ * Response shape:
+ *   {
+ *     query: string,
+ *     results: SearchResult[],     // merged, sorted desc by timestamp, sliced to limit
+ *     totalMatches: number,        // sum of returned result counts across providers
+ *     searchedFiles: number,       // sum across providers (diagnostic)
+ *     durationMs: number,
+ *     partial: boolean,            // any provider timed out OR rejected
+ *     timedOutProviders: string[], // ids of providers that timed out / rejected
+ *     timedOut: boolean,           // legacy alias = partial; deprecated, removed in a future release
+ *   }
+ *
+ * Requirements: SRCH-01 (allSettled dispatch + merge), SRCH-02 (provider field),
+ * SRCH-03 (partial-results contract), SRCH-04 (split budget; no Claude-only
+ * regression), SRCH-06 (single execution context, not N workers).
  */
-app.get('/api/search', requireAuth, (req, res) => {
+app.get('/api/search', requireAuth, async (req, res) => {
   const query = req.query.q;
   if (!query || typeof query !== 'string' || query.trim().length < 2) {
     return res.status(400).json({ error: 'Query parameter "q" must be at least 2 characters.' });
   }
-
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 200);
-  const searchQuery = query.trim().toLowerCase();
+  const trimmedQuery = query.trim();
   const startTime = Date.now();
-  const TIMEOUT_MS = 5000; // 5-second timeout
 
-  const files = getSearchableFiles();
-  const results = [];
-  let totalMatches = 0;
-  let searchedFiles = 0;
-  let timedOut = false;
-
-  for (const fileInfo of files) {
-    // Check timeout before processing each file
-    if (Date.now() - startTime > TIMEOUT_MS) {
-      timedOut = true;
-      break;
-    }
-
-    searchedFiles++;
-
-    let content;
-    try {
-      content = fs.readFileSync(fileInfo.filePath, 'utf-8');
-    } catch (_) {
-      continue; // Skip files that can't be read
-    }
-
-    const lines = content.split('\n');
-    let sessionName = null; // Lazy - computed on first match
-
-    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-      // Check timeout inside large files too
-      if (Date.now() - startTime > TIMEOUT_MS) {
-        timedOut = true;
-        break;
-      }
-
-      const line = lines[lineIdx];
-      if (!line.trim()) continue;
-
-      let entry;
-      try {
-        entry = JSON.parse(line);
-      } catch (_) {
-        continue; // Skip corrupt/binary lines
-      }
-
-      const inner = entry.message || entry;
-      const role = entry.type || inner.role;
-      if (role !== 'user' && role !== 'human' && role !== 'assistant') continue;
-
-      const c = inner.content;
-      let text = '';
-      if (typeof c === 'string') {
-        text = c;
-      } else if (Array.isArray(c)) {
-        const textBlocks = c.filter(b => b.type === 'text' && b.text);
-        text = textBlocks.map(b => b.text).join('');
-      }
-
-      if (!text) continue;
-
-      // Case-insensitive search
-      const lowerText = text.toLowerCase();
-      const matchIndex = lowerText.indexOf(searchQuery);
-      if (matchIndex === -1) continue;
-
-      totalMatches++;
-
-      // Only collect up to `limit` result objects
-      if (results.length < limit) {
-        // Lazy-load session name on first match for this file
-        if (sessionName === null) {
-          sessionName = extractSessionName(fileInfo.filePath, fileInfo.sessionId);
-        }
-
-        // Build ~200 char snippet around the match
-        const snippetRadius = 100;
-        const snippetStart = Math.max(0, matchIndex - snippetRadius);
-        const snippetEnd = Math.min(text.length, matchIndex + searchQuery.length + snippetRadius);
-        let snippet = text.substring(snippetStart, snippetEnd)
-          .replace(/[\r\n]+/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (snippetStart > 0) snippet = '...' + snippet;
-        if (snippetEnd < text.length) snippet = snippet + '...';
-
-        // Extract timestamp from the entry
-        const timestamp = entry.timestamp || null;
-
-        results.push({
-          sessionId: fileInfo.sessionId,
-          sessionName,
-          projectPath: fileInfo.realPath,
-          projectName: fileInfo.projectName,
-          timestamp,
-          role: (role === 'human') ? 'user' : role,
-          snippet,
-          lineNumber: lineIdx + 1, // 1-based line number
-        });
-      }
-    }
-
-    if (timedOut) break;
+  // PITFALL F7 (mirrors Plan 15-02): snapshot the enabled provider set ONCE
+  // on the first executable line. A mid-request toggle does NOT change this
+  // snapshot.
+  const enabled = registry.listEnabled();
+  if (enabled.length === 0) {
+    return res.json({
+      query: trimmedQuery,
+      results: [],
+      totalMatches: 0,
+      searchedFiles: 0,
+      durationMs: 0,
+      partial: false,
+      timedOutProviders: [],
+      timedOut: false,
+    });
   }
 
-  // Sort by timestamp descending (most recent first); null timestamps go last
-  results.sort((a, b) => {
+  // Per-provider budget. Claude-only users (default v1.2) get the full 5000ms;
+  // Claude+Codex users get 2500ms each, etc.
+  const perProviderBudget = Math.floor(SEARCH_TOTAL_BUDGET_MS / enabled.length);
+
+  // Dispatch in parallel. Promise.allSettled is required so a single failed
+  // provider does not crash the response (SRCH-03).
+  const settled = await Promise.allSettled(
+    enabled.map((p) => racedSearch(p, trimmedQuery, limit, perProviderBudget, SEARCH_TIMEOUT_GRACE_MS))
+  );
+
+  const merged = [];
+  const timedOutProviders = [];
+  let totalMatches = 0;
+  let searchedFiles = 0;
+
+  for (let i = 0; i < enabled.length; i++) {
+    const provider = enabled[i];
+    const result = settled[i];
+    if (result.status === 'rejected') {
+      console.error('[search] provider ' + provider.id + ' rejected: ' +
+        (result.reason && result.reason.message ? result.reason.message : result.reason));
+      timedOutProviders.push(provider.id);
+      continue;
+    }
+    const v = result.value;
+    if (v && v.__timedOut === true) {
+      timedOutProviders.push(provider.id);
+      continue;
+    }
+    if (v && Array.isArray(v.results)) {
+      // Each result already carries its provider field (set inside the
+      // provider). The dispatcher does NOT re-tag; the provider owns its
+      // own identity (SRCH-02).
+      for (const r of v.results) merged.push(r);
+      totalMatches += v.results.length;
+    }
+    if (v && typeof v.searchedFiles === 'number') {
+      searchedFiles += v.searchedFiles;
+    }
+    if (v && v.timedOut === true) {
+      timedOutProviders.push(provider.id);
+      // The provider's own results may still be partially populated; we keep
+      // them in merged but mark the provider in timedOutProviders so the
+      // frontend can surface the partial-results state in the UI.
+    }
+  }
+
+  // Merge sort: descending timestamp (matches v1.1 sort exactly).
+  // null timestamps sink to the end so the v1.1 wire shape is preserved.
+  merged.sort((a, b) => {
     if (!a.timestamp && !b.timestamp) return 0;
     if (!a.timestamp) return 1;
     if (!b.timestamp) return -1;
     return new Date(b.timestamp) - new Date(a.timestamp);
   });
 
-  const durationMs = Date.now() - startTime;
+  const sliced = merged.slice(0, limit);
+  const partial = timedOutProviders.length > 0;
 
   return res.json({
-    query: query.trim(),
-    results,
+    query: trimmedQuery,
+    results: sliced,
     totalMatches,
     searchedFiles,
-    durationMs,
-    timedOut,
+    durationMs: Date.now() - startTime,
+    partial,
+    timedOutProviders,
+    timedOut: partial, // legacy alias for v1.1 callers; deprecated, kept for one release
   });
 });
 
@@ -7574,7 +7891,9 @@ function getGlobalSessionFileMap() {
   let checkedSessions = 0;
 
   for (const session of activeSessions) {
-    const jsonlPath = findJsonlFile(session.resumeSessionId);
+    // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+    const provider = getProviderForSession(session);
+    const jsonlPath = provider ? provider.findArtifactPath(session.resumeSessionId) : null;
     if (!jsonlPath) continue;
     checkedSessions++;
     const files = extractModifiedFilesFromJsonl(jsonlPath);
@@ -7921,6 +8240,7 @@ app.use((err, req, res, _next) => {
  */
 // Reference to PTY manager for cleanup on shutdown
 let _ptyManager = null;
+let _scheduler = null;
 
 /**
  * Backfill resumeSessionId for sessions that have a workingDir but no resumeSessionId.
@@ -7936,7 +8256,9 @@ function backfillResumeSessionIds() {
     for (const session of sessions) {
       if (session.resumeSessionId || !session.workingDir) continue;
 
-      const result = findJsonlByWorkingDir(session.workingDir);
+      // Plan 15-01 (DISC-03): dispatch through provider abstraction.
+      const provider = getProviderForSession(session);
+      const result = provider ? provider.findArtifactByWorkingDir(session.workingDir) : null;
       if (result) {
         store.updateSession(session.id, { resumeSessionId: result.claudeSessionId });
         backfilled++;
@@ -7975,8 +8297,18 @@ function startServer(port = 3456, host = '127.0.0.1') {
   const { ptyWss, ptyManager } = attachPtyWebSocket(server);
   _ptyManager = ptyManager;
 
-  // Cleanup tunnels and PTY sessions on shutdown
+  // ─── Scheduler ───────────────────────────────────────────────
+  const { Scheduler } = require('./scheduler');
+  const { mountScheduleRoutes } = require('./scheduler-routes');
+  _scheduler = new Scheduler({ ptyManager: _ptyManager, store: getStore() });
+  _scheduler.start();
+  mountScheduleRoutes(app, { requireAuth, scheduler: _scheduler, store: getStore() });
+
+  // Cleanup tunnels, scheduler, and PTY sessions on shutdown
   const cleanup = () => {
+    if (_scheduler) {
+      try { _scheduler.stop(); } catch (_) {}
+    }
     if (_ptyManager) {
       try { _ptyManager.destroyAll(); } catch (_) {}
     }
@@ -8000,9 +8332,44 @@ function getPtyManager() {
 
 // ─── Exports ───────────────────────────────────────────────
 
+/**
+ * Plan 22-03: invoked by the provider registry when a provider's
+ * filesystem watcher (or fallback poll) detects a change. Invalidates
+ * the cached discover entry for that provider and broadcasts
+ * 'discover:refreshed' so connected SSE clients re-fetch /api/discover.
+ *
+ * @param {string} providerId
+ */
+function onProviderDiscoverChange(providerId) {
+  if (!providerId || typeof providerId !== 'string') return;
+  try { _discoverCache.delete(providerId); } catch (_) {}
+  try { broadcastSSE('discover:refreshed', { provider: providerId }); } catch (_) {}
+}
+
 module.exports = {
   app,
   startServer,
   getPtyManager,
   structuredError,
+  extractCustomTitle,
+  onProviderDiscoverChange,
+  // Plan 15-01 (DISC-03): exposed for unit tests in
+  // test/find-jsonl-refactor.test.js. Production callers do not consume
+  // this export; the helper is invoked inline by route handlers above.
+  getProviderForSession,
+  // Plan 15-02 (DISC-01/02/04/05): exposed for the integration tests in
+  // test/discover-route.test.js (cache-spy, snapshot semantics, per-
+  // provider invalidation). Production callers do not consume these
+  // exports; they are inline state inside the /api/discover handler.
+  _discoverCache,
+  DISCOVER_CACHE_TTL,
+  groupProviderSessionsForUI,
+  registry,
+  claudeProvider,
+  // Plan 16-01 (SRCH-01..04, SRCH-06): exposed for the integration tests in
+  // test/search-dispatch.test.js (budget-split assertions, racedSearch
+  // shape spying). Production callers do not consume these exports.
+  racedSearch,
+  SEARCH_TOTAL_BUDGET_MS,
+  SEARCH_TIMEOUT_GRACE_MS,
 };

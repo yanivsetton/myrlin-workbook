@@ -102,6 +102,19 @@ class CWMApp {
       allSessions: [],  // Always holds ALL sessions (for sidebar rendering)
       groups: [],
       projects: [],
+      // Phase 18-02 + 18-04: per-provider project storage (v1.2 native object
+      // shape). Plan 18-04 retired the Phase 15 back-compat shim; state.projects
+      // is now a merged-flat view computed from state.projectsByProvider by
+      // loadProjects, kept populated so Plan 18-02's render-time provider
+      // filter (which walks state.projects) continues to work unchanged.
+      projectsByProvider: {},
+      // Phase 18-02: provider metadata loaded from GET /api/providers; used by
+      // the sidebar tab strip and Plan 18-03's Settings Providers section.
+      providers: [],
+      // Phase 18-02: active sidebar tab filter. 'all' shows every provider;
+      // any other value is a provider id from state.providers. Persisted to
+      // localStorage so reloads land on the user's last selection.
+      activeProviderTab: localStorage.getItem('cwm_activeProviderTab') || 'all',
       activeWorkspace: null,
       selectedSession: null,
       viewMode: localStorage.getItem('cwm_viewMode') || 'terminal',       // workspace | all | recent | terminal
@@ -129,6 +142,7 @@ class CWMApp {
         autoOpenTerminal: true,
         autoTrustDialogs: false,
         maxConcurrentTasks: 4,
+        headerHeight: 80,
         defaultModelPlanning: '',
         defaultModelRunning: '',
       }, JSON.parse(localStorage.getItem('cwm_settings') || '{}')),
@@ -142,10 +156,12 @@ class CWMApp {
     // ─── Terminal panes ──────────────────────────────────────────
     this.terminalPanes = new Array(CWMApp.MAX_PANES).fill(null);
     this._activeTerminalSlot = null;
+    this._paneRefreshTimers = {};
     // Cache of TerminalPane instances per group to avoid reconnection on tab switch.
     // Key: groupId, Value: { panes: [TerminalPane|null x MAX_PANES], domFragments: [DocumentFragment|null x MAX_PANES] }
     this._groupPaneCache = {};
     this.PANE_SLOT_COLORS = ['mauve', 'blue', 'green', 'peach', 'red', 'pink'];
+    this.TAB_COLORS = (window.InstanceColors && window.InstanceColors.TAB_COLORS) || [];
     this._gridColSizes = [1, 1];  // fr ratios for column widths
     this._gridRowSizes = [1, 1];  // fr ratios for row heights
     // Voice recognition instances per slot (for mic-to-terminal input)
@@ -224,6 +240,8 @@ class CWMApp {
       app: document.getElementById('app'),
       sidebarToggle: document.getElementById('sidebar-toggle'),
       sidebar: document.getElementById('sidebar'),
+      // Phase 18-02: sidebar provider tab strip (rendered by renderProviderTabs)
+      sidebarProviderTabs: document.getElementById('sidebar-provider-tabs'),
       workspaceList: document.getElementById('workspace-list'),
       workspaceCount: document.getElementById('workspace-count'),
       createWorkspaceBtn: document.getElementById('create-workspace-btn'),
@@ -239,6 +257,7 @@ class CWMApp {
       logoutBtn: document.getElementById('logout-btn'),
       themeToggleBtn: document.getElementById('theme-toggle-btn'),
       themeDropdown: document.getElementById('theme-dropdown'),
+      vkbToggleBtn: document.getElementById('vkb-toggle-btn'),
       scaleDownBtn: document.getElementById('scale-down-btn'),
       scaleUpBtn: document.getElementById('scale-up-btn'),
 
@@ -576,6 +595,43 @@ class CWMApp {
         if (this.els.themeDropdown) this.els.themeDropdown.hidden = true;
       });
     }
+
+    // Virtual keyboard toggle. inputmode="none" is a no-op on devices without
+    // a soft keyboard, so we apply it unconditionally instead of trying to
+    // detect "is mobile" (which is unreliable across browsers).
+    this._vkbDisabled = localStorage.getItem('cwm_vkb_disabled') === '1';
+    this._applyVkbState();
+    if (this.els.vkbToggleBtn) {
+      this.els.vkbToggleBtn.addEventListener('click', () => {
+        this._vkbDisabled = !this._vkbDisabled;
+        localStorage.setItem('cwm_vkb_disabled', this._vkbDisabled ? '1' : '0');
+        this._applyVkbState();
+      });
+      // Watch for newly-created xterm helper textareas and apply state to them.
+      const obs = new MutationObserver((muts) => {
+        if (!this._vkbDisabled) return;
+        for (const m of muts) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType !== 1) continue;
+            if (n.matches && n.matches('.xterm-helper-textarea')) {
+              n.setAttribute('inputmode', 'none');
+            } else if (n.querySelectorAll) {
+              n.querySelectorAll('.xterm-helper-textarea').forEach(t => t.setAttribute('inputmode', 'none'));
+            }
+          }
+        }
+      });
+      obs.observe(document.body, { childList: true, subtree: true });
+    }
+
+    // While any HTML5 drag is active, mark <body> so the mobile sidebar
+    // backdrop becomes pointer-events: none. Without this, on mobile the
+    // backdrop occludes terminal panes for elementFromPoint, so the
+    // DragDropTouch polyfill never fires dragover/drop on the pane behind it.
+    document.addEventListener('dragstart', () => document.body.classList.add('cwm-dragging'), true);
+    const clearDragging = () => document.body.classList.remove('cwm-dragging');
+    document.addEventListener('dragend', clearDragging, true);
+    document.addEventListener('drop', clearDragging, true);
 
     // Sidebar toggle (mobile)
     this.els.sidebarToggle.addEventListener('click', () => this.toggleSidebar());
@@ -1424,6 +1480,14 @@ class CWMApp {
         return;
       }
 
+      // Pip click — navigate to that instance (handled BEFORE session-item click).
+      const pip = e.target.closest('.instance-indicator');
+      if (pip && pip.dataset.tabId) {
+        e.stopPropagation();
+        this._navigateToInstance(pip.dataset.tabId, parseInt(pip.dataset.slot, 10));
+        return;
+      }
+
       const wsSessionItem = e.target.closest('.ws-session-item');
       if (wsSessionItem) {
         e.stopPropagation();
@@ -1481,6 +1545,18 @@ class CWMApp {
         const gid = groupHeader.dataset.groupId;
         this._groupCollapseState[gid] = items ? items.hidden : false;
         try { localStorage.setItem('cwm_groupCollapseState', JSON.stringify(this._groupCollapseState)); } catch (_) {}
+        return;
+      }
+
+      // Plan 22-05: intercept × clicks on the group chip BEFORE the
+      // workspace-item activation. Otherwise clicking × would also fire
+      // the row click and toggle the accordion.
+      const removeFromGroupBtn = e.target.closest('[data-action="remove-from-group"]');
+      if (removeFromGroupBtn) {
+        e.stopPropagation();
+        e.preventDefault();
+        const wsId = removeFromGroupBtn.dataset.workspaceId;
+        if (wsId) this.removeWorkspaceFromGroup(wsId);
         return;
       }
 
@@ -1691,9 +1767,12 @@ class CWMApp {
             const projectName = ps.projectPath ? (ps.projectPath.split('\\').pop() || ps.projectPath.split('/').pop() || claudeSessionId) : claudeSessionId;
             const shortId = claudeSessionId.length > 8 ? claudeSessionId.substring(0, 8) : claudeSessionId;
             const friendlyName = projectName + ' (' + shortId + ')';
+            // Phase 18-04 (UI-10): forward the provider tag from the drag
+            // payload so the new session record retains provider identity.
+            const psProvider = ps.provider || 'claude'; // gsd:provider-literal-allowed (Phase 18 drag-drop default; v1.1-shaped data lacks provider)
             await this.api('POST', '/api/sessions', {
               name: friendlyName, workspaceId: targetWsId, workingDir: ps.projectPath,
-              topic: 'Resumed session', command: 'claude', resumeSessionId: claudeSessionId,
+              topic: 'Resumed session', command: 'claude', resumeSessionId: claudeSessionId, provider: psProvider, // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
             });
             this.showToast(`Session "${friendlyName}" added`, 'success');
             await this.loadSessions();
@@ -1710,9 +1789,11 @@ class CWMApp {
           e.preventDefault(); e.stopPropagation();
           try {
             const project = JSON.parse(projectJson);
+            // Phase 18-04 (UI-10): forward the provider tag from the drag payload.
+            const projProvider = project.provider || 'claude'; // gsd:provider-literal-allowed (Phase 18 drag-drop default; v1.1-shaped data lacks provider)
             await this.api('POST', '/api/sessions', {
               name: project.name, workspaceId: targetWsId, workingDir: project.path,
-              topic: '', command: 'claude',
+              topic: '', command: 'claude', provider: projProvider, // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
             });
             this.showToast(`Session "${project.name}" created`, 'success');
             await this.loadSessions();
@@ -1821,14 +1902,21 @@ class CWMApp {
         const sessionItem = e.target.closest('.project-session-item');
         if (sessionItem) {
           e.preventDefault(); e.stopPropagation();
-          this.showProjectSessionContextMenu(sessionItem.dataset.sessionName, sessionItem.dataset.projectPath, e.clientX, e.clientY);
+          // Forward provider from data-provider so Codex sessions resume
+          // through `codex resume <id>` instead of `claude resume <id>`.
+          // Bug fix v1.2.0-alpha.5: previously hardcoded to claude here.
+          const itemProvider = sessionItem.dataset.provider || 'claude'; /* gsd:provider-literal-allowed (back-compat default) */
+          this.showProjectSessionContextMenu(sessionItem.dataset.sessionName, sessionItem.dataset.projectPath, e.clientX, e.clientY, itemProvider);
           return;
         }
         const header = e.target.closest('.project-accordion-header');
         if (header) {
           e.preventDefault(); e.stopPropagation();
           const accordion = header.closest('.project-accordion');
-          this.showProjectContextMenu(accordion.dataset.encoded, header.querySelector('.project-name').textContent, accordion.dataset.path, e.clientX, e.clientY);
+          // Forward the project's provider so "New Session Here" spawns the
+          // right CLI (was always Claude before — see showProjectContextMenu).
+          const accProvider = (accordion && accordion.dataset.provider) || 'claude'; /* gsd:provider-literal-allowed (back-compat default) */
+          this.showProjectContextMenu(accordion.dataset.encoded, header.querySelector('.project-name').textContent, accordion.dataset.path, e.clientX, e.clientY, accProvider);
         }
       });
 
@@ -1837,11 +1925,17 @@ class CWMApp {
         if (sessionItem) {
           e.stopPropagation();
           const nameEl = sessionItem.querySelector('.project-session-name');
+          // Phase 18-04 (UI-10): forward the provider id from the dragged
+          // element's data-provider attribute (set by Plan 18-01) so drops
+          // preserve provider identity end-to-end. v1.1-shaped data lacks
+          // the field; default to the back-compat value.
+          const dragProvider = sessionItem.dataset.provider || 'claude'; /* gsd:provider-literal-allowed */
           e.dataTransfer.setData('cwm/project-session', JSON.stringify({
             sessionName: sessionItem.dataset.sessionName,
             projectPath: sessionItem.dataset.projectPath,
             projectEncoded: sessionItem.dataset.projectEncoded,
             displayName: nameEl ? nameEl.textContent : '',
+            provider: dragProvider,
           }));
           e.dataTransfer.effectAllowed = 'copy';
           sessionItem.classList.add('dragging');
@@ -1850,10 +1944,14 @@ class CWMApp {
         const header = e.target.closest('.project-accordion-header');
         if (header) {
           const accordion = header.closest('.project-accordion');
+          // Phase 18-04 (UI-10): same provider propagation, sourced from
+          // the parent .project-accordion's data-provider attribute.
+          const accordionProvider = (accordion && accordion.dataset.provider) || 'claude'; /* gsd:provider-literal-allowed */
           e.dataTransfer.setData('cwm/project', JSON.stringify({
             encoded: accordion.dataset.encoded,
             path: accordion.dataset.path,
             name: header.querySelector('.project-name').textContent,
+            provider: accordionProvider,
           }));
           e.dataTransfer.effectAllowed = 'copy';
           header.classList.add('dragging');
@@ -1870,7 +1968,10 @@ class CWMApp {
         if (sessionItem) {
           projLPTimer = setTimeout(() => {
             const touch = e.touches[0];
-            if (touch) this.showProjectSessionContextMenu(sessionItem.dataset.sessionName, sessionItem.dataset.projectPath, touch.clientX, touch.clientY);
+            if (touch) {
+              const itemProvider = sessionItem.dataset.provider || 'claude'; /* gsd:provider-literal-allowed (back-compat default) */
+              this.showProjectSessionContextMenu(sessionItem.dataset.sessionName, sessionItem.dataset.projectPath, touch.clientX, touch.clientY, itemProvider);
+            }
           }, 500);
           return;
         }
@@ -1880,7 +1981,8 @@ class CWMApp {
             const touch = e.touches[0];
             if (touch) {
               const accordion = header.closest('.project-accordion');
-              this.showProjectContextMenu(accordion.dataset.encoded, header.querySelector('.project-name').textContent, accordion.dataset.path, touch.clientX, touch.clientY);
+              const accProvider = (accordion && accordion.dataset.provider) || 'claude'; /* gsd:provider-literal-allowed (back-compat default, mirrors mouse contextmenu) */
+              this.showProjectContextMenu(accordion.dataset.encoded, header.querySelector('.project-name').textContent, accordion.dataset.path, touch.clientX, touch.clientY, accProvider);
             }
           }, 500);
         }
@@ -1896,6 +1998,13 @@ class CWMApp {
     this.showApp();
     this.initDragAndDrop();
     this.initTerminalResize();
+    // Plan 19-02 (PTY-04, PTY-05): build window.CWMProviderSpecs BEFORE
+    // restoring terminal panes. TerminalPane.mount() reads its provider
+    // spec at mount time; if the spec map is missing, idle dispatch and
+    // Shift+Enter fall back to the defensive Claude defaults baked into
+    // terminal.js. Fetching before initTerminalGroups means real specs are
+    // available for both Claude and Codex panes on first paint.
+    await this.fetchProviderSpecs();
     // Terminal group restore spawns PTY sessions and can be slow.
     // Run it in the background so login resolves immediately.
     this.initTerminalGroups().catch(e => console.error('Terminal groups init:', e));
@@ -1907,6 +2016,7 @@ class CWMApp {
     this.connectSSE();
     this.startConflictChecks();
     this.checkForUpdates();
+    this.startSchedulePolling();
   }
 
   async init() {
@@ -2098,6 +2208,10 @@ class CWMApp {
       this.loadStats(),
       this.loadGroups(),
       this.loadProjects(),
+      // Phase 18-02: load provider registry so the sidebar tab strip is
+      // populated on initial paint. Fails gracefully (warn-only) so a stale
+      // server does not block the rest of the UI.
+      this.loadProviders(),
     ]);
 
     // Restore active workspace from localStorage if still valid
@@ -2489,7 +2603,7 @@ class CWMApp {
         const cmdInput = document.getElementById('modal-field-command');
         if (nameInput && !nameInput.value) nameInput.value = tpl.name;
         if (dirInput && tpl.workingDir) dirInput.value = tpl.workingDir;
-        if (cmdInput && tpl.command && tpl.command !== 'claude') cmdInput.value = tpl.command;
+        if (cmdInput && tpl.command && tpl.command !== 'claude') cmdInput.value = tpl.command; // gsd:provider-literal-allowed (template default-equality check; refactor deferred to Phase 18)
         this.showToast(`Template "${tpl.name}" applied`, 'success');
       },
     });
@@ -2524,7 +2638,7 @@ class CWMApp {
     try {
       await this.api('POST', '/api/templates', {
         name: result.name,
-        command: session.command || 'claude',
+        command: session.command || 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
         workingDir: session.workingDir || '',
         bypassPermissions: !!session.bypassPermissions,
         verbose: !!session.verbose,
@@ -2549,7 +2663,7 @@ class CWMApp {
         name: `${name} - new`,
         workspaceId,
         workingDir: dir,
-        command: 'claude',
+        command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
       };
       if (flags.bypassPermissions) payload.bypassPermissions = true;
       const data = await this.api('POST', '/api/sessions', payload);
@@ -2895,9 +3009,18 @@ class CWMApp {
    * @param {string} sessionId - The session to build items for
    * @returns {Array|null} Array of menu items, or null if session not found
    */
-  _buildSessionContextItems(sessionId) {
+  _buildSessionContextItems(sessionId, tp = null) {
     const session = (this.state.allSessions || this.state.sessions).find(s => s.id === sessionId);
-    if (!session) return null;
+    if (!session) {
+      // Plan 22-04: ad-hoc fallback. Some panes (Codex Desktop sessions
+      // opened via right-click, drag-dropped Claude sessions, etc.) have no
+      // Myrlin store record. Build a reduced item list using the pane's
+      // spawnOpts so the right-click is still useful. Items that require
+      // server-side state we don't have (Start/Stop/Restart by id, Tags,
+      // Spinoff Tasks, Move-to-workspace) are skipped on purpose.
+      if (!tp) return null;
+      return this._buildAdHocSessionContextItems(sessionId, tp);
+    }
 
     const isRunning = session.status === 'running' || session.status === 'idle';
     const isBypassed = !!session.bypassPermissions;
@@ -3077,6 +3200,91 @@ class CWMApp {
     }
   }
 
+  /**
+   * Build a reduced item list for an ad-hoc pane (no Myrlin store record).
+   *
+   * Plan 22-04: right-click on a Codex Desktop pane opened via "Open in
+   * Terminal" used to show almost nothing because _buildSessionContextItems
+   * bailed early when no store record existed. This factory returns the
+   * universal subset that works without server-side state: naming
+   * affordances, insights (copy ID, copy path, summarize), an "Add to
+   * active workspace" adopter, and Open in File Manager. Provider-specific
+   * settings (Codex's model/sandbox/etc.) live in _buildCodexPaneMenu and
+   * are added separately by the pane right-click dispatcher.
+   *
+   * @param {string} sessionId - Upstream CLI session UUID (Codex rollout
+   *   id, Claude session id, etc.).
+   * @param {Object} tp - TerminalPane instance for the pane.
+   * @returns {Array<Object>} Menu items in the standard {label, icon,
+   *   action, submenu?} shape used by _renderContextItems.
+   */
+  _buildAdHocSessionContextItems(sessionId, tp) {
+    const items = [];
+    const provider = (tp.spawnOpts && tp.spawnOpts.provider) || 'claude'; // gsd:provider-literal-allowed (back-compat default)
+    const cwd = (tp.spawnOpts && tp.spawnOpts.cwd) || null;
+    const slotIdx = this.terminalPanes.findIndex(p => p === tp);
+
+    items.push({
+      label: 'Naming', icon: '&#9998;',
+      submenu: [
+        { label: 'Rename Pane', action: () => {
+          if (slotIdx < 0) return;
+          const titleEl = document.querySelector('#term-pane-' + slotIdx + ' .terminal-pane-title');
+          if (titleEl) this.startTerminalPaneRename(titleEl, slotIdx, sessionId, false);
+        }},
+        { label: 'Auto Title', action: () => this.autoTitleProjectSession(sessionId) },
+      ],
+    });
+
+    const insightsItems = [
+      { label: 'Summarize', action: () => this.summarizeSession(sessionId, sessionId) },
+      { label: 'Copy Session ID', action: () => {
+        navigator.clipboard.writeText(sessionId);
+        this.showToast('Session ID copied', 'success');
+      }},
+    ];
+    if (cwd) {
+      insightsItems.push({ label: 'Copy Path', action: () => {
+        navigator.clipboard.writeText(cwd);
+        this.showToast('Path copied', 'success');
+      }});
+    }
+    items.push({ label: 'Insights', icon: '&#128220;', submenu: insightsItems });
+
+    if (this.state.activeWorkspace) {
+      items.push({
+        label: 'Add to ' + this.state.activeWorkspace.name, icon: '&#43;', action: async () => {
+          const cliBinary = this.getProviderCliBinary(provider);
+          const customTitle = this.getProjectSessionTitle(sessionId);
+          let friendlyName = customTitle;
+          if (!friendlyName) {
+            const folder = cwd ? (cwd.split(/[\\/]/).pop() || sessionId) : sessionId;
+            const shortId = sessionId.length > 8 ? sessionId.substring(0, 8) : sessionId;
+            friendlyName = folder + ' (' + shortId + ')';
+          }
+          try {
+            await this.api('POST', '/api/sessions', {
+              name: friendlyName,
+              workspaceId: this.state.activeWorkspace.id,
+              workingDir: cwd || '',
+              topic: 'Adopted from ad-hoc pane',
+              command: cliBinary,
+              provider,
+              resumeSessionId: sessionId,
+            });
+            if (typeof this.loadSessions === 'function') await this.loadSessions();
+            if (typeof this.renderWorkspaces === 'function') this.renderWorkspaces();
+            this.showToast('Added to ' + this.state.activeWorkspace.name, 'success');
+          } catch (err) {
+            this.showToast(err.message || 'Failed to add', 'error');
+          }
+        },
+      });
+    }
+
+    return items;
+  }
+
   showContextMenu(sessionId, x, y) {
     const session = (this.state.allSessions || this.state.sessions).find(s => s.id === sessionId);
     if (!session) return;
@@ -3176,10 +3384,17 @@ class CWMApp {
     return parts.join(' > ');
   }
 
-  showProjectSessionContextMenu(sessionName, projectPath, x, y) {
+  showProjectSessionContextMenu(sessionName, projectPath, x, y, provider) {
     const items = [];
+    // Bug fix v1.2.0-alpha.5: previously this function hardcoded the
+    // Claude cliBinary so right-click "Open in Terminal" on a Codex Desktop
+    // session spawned the wrong CLI and failed with "session id cannot be
+    // found". Provider now flows from the data-provider attribute on the
+    // session item through the contextmenu dispatcher.
+    const resolvedProvider = provider || 'claude'; /* gsd:provider-literal-allowed (back-compat default) */
+    const cliBinary = this.getProviderCliBinary(resolvedProvider);
 
-    // Open in terminal (resume the Claude session) - no workspace needed
+    // Open in terminal - resume the session via the right provider's CLI.
     items.push({
       label: 'Open in Terminal', icon: '&#9654;', action: () => {
         const emptySlot = this.terminalPanes.findIndex(p => p === null);
@@ -3192,7 +3407,8 @@ class CWMApp {
         this.openTerminalInPane(emptySlot, sessionName, title, {
           cwd: projectPath,
           resumeSessionId: sessionName,
-          command: 'claude',
+          command: cliBinary,
+          provider: resolvedProvider,
         });
       },
     });
@@ -3204,16 +3420,22 @@ class CWMApp {
           this.showToast('Select or create a project first', 'warning');
           return;
         }
-        // Use project folder name as friendly default name instead of raw UUID
-        const projectName = projectPath ? projectPath.split('\\').pop() || projectPath.split('/').pop() || sessionName : sessionName;
-        const shortId = sessionName.length > 8 ? sessionName.substring(0, 8) : sessionName;
-        const friendlyName = projectName + ' (' + shortId + ')';
+        const customTitle = this.getProjectSessionTitle(sessionName);
+        let friendlyName;
+        if (customTitle) {
+          friendlyName = customTitle;
+        } else {
+          const projectName = projectPath ? projectPath.split('\\').pop() || projectPath.split('/').pop() || sessionName : sessionName;
+          const shortId = sessionName.length > 8 ? sessionName.substring(0, 8) : sessionName;
+          friendlyName = projectName + ' (' + shortId + ')';
+        }
         this.api('POST', '/api/sessions', {
           name: friendlyName,
           workspaceId: this.state.activeWorkspace.id,
           workingDir: projectPath,
           topic: 'Resumed session',
-          command: 'claude',
+          command: cliBinary,
+          provider: resolvedProvider,
           resumeSessionId: sessionName,
         }).then(async () => {
           await this.loadSessions();
@@ -3277,9 +3499,16 @@ class CWMApp {
     this._renderContextItems(projectName, items, x, y);
   }
 
-  showProjectContextMenu(encodedName, displayName, projectPath, x, y) {
+  showProjectContextMenu(encodedName, displayName, projectPath, x, y, projectProvider) {
     const items = [];
     const isHidden = this.state.hiddenProjects.has(encodedName);
+    // The project accordion in the sidebar carries data-provider on the parent
+    // element. The caller passes it through so the "New Session" menu items
+    // below can spawn the right CLI for the folder (was previously hard-coded
+    // to the Claude CLI, so right-clicking a Codex folder opened a Claude
+    // session). Default falls back to the bootstrap provider when callers
+    // pre-date this parameter or state.providers has not loaded yet.
+    const resolvedProjectProvider = projectProvider || 'claude'; /* gsd:provider-literal-allowed (back-compat default for callers that don't pass) */
 
     // Hide/unhide entire project
     if (isHidden) {
@@ -3317,41 +3546,64 @@ class CWMApp {
     if (projectPath) {
       items.push({ type: 'sep' });
 
-      // New Claude session in this project directory
-      items.push({
-        label: 'New Session Here', icon: '&#9654;', action: () => {
-          const emptySlot = this.terminalPanes.findIndex(p => p === null);
-          if (emptySlot === -1) {
-            this.showToast('All terminal panes full. Close one first.', 'warning');
-            return;
-          }
-          const sid = 'proj-' + Date.now().toString(36);
-          this.setViewMode('terminal');
-          this.openTerminalInPane(emptySlot, sid, displayName, {
-            cwd: projectPath,
-            command: 'claude',
-          });
-        },
-      });
+      // Build provider-aware "New Session" items. Folder's native provider
+      // appears first; any other enabled provider follows. This replaces the
+      // pre-Phase-18 hard-coded command path that always opened a Claude
+      // session regardless of the folder's provider, so right-clicking a
+      // Codex folder used to start the wrong CLI.
+      const enabled = (this.state.providers || []).filter(p => p && p.enabled);
+      const ordered = enabled.length
+        ? enabled.slice().sort((a, b) =>
+            a.id === resolvedProjectProvider ? -1
+              : b.id === resolvedProjectProvider ? 1
+              : 0)
+        : [{ id: 'claude', displayName: 'Claude', enabled: true }]; /* gsd:provider-literal-allowed (last-resort default if providers haven't loaded) */
 
-      items.push({
-        label: 'New Session (Bypass)', icon: '&#9888;', action: () => {
-          const emptySlot = this.terminalPanes.findIndex(p => p === null);
-          if (emptySlot === -1) {
-            this.showToast('All terminal panes full. Close one first.', 'warning');
-            return;
-          }
-          const sid = 'proj-' + Date.now().toString(36);
-          this.setViewMode('terminal');
-          this.openTerminalInPane(emptySlot, sid, displayName, {
-            cwd: projectPath,
-            command: 'claude',
-            bypassPermissions: true,
-          });
-        },
-      });
+      for (const prov of ordered) {
+        const providerId = prov.id;
+        const providerLabel = prov.displayName
+          || (providerId.charAt(0).toUpperCase() + providerId.slice(1));
+        const cliBinary = this.getProviderCliBinary(providerId);
 
-      // Start a new session with project context pre-injected
+        items.push({
+          label: 'New ' + providerLabel + ' Session Here', icon: '&#9654;', action: () => {
+            const emptySlot = this.terminalPanes.findIndex(p => p === null);
+            if (emptySlot === -1) {
+              this.showToast('All terminal panes full. Close one first.', 'warning');
+              return;
+            }
+            const sid = 'proj-' + Date.now().toString(36);
+            this.setViewMode('terminal');
+            this.openTerminalInPane(emptySlot, sid, displayName, {
+              cwd: projectPath,
+              command: cliBinary,
+              provider: providerId,
+            });
+          },
+        });
+
+        items.push({
+          label: 'New ' + providerLabel + ' Session (Bypass)', icon: '&#9888;', action: () => {
+            const emptySlot = this.terminalPanes.findIndex(p => p === null);
+            if (emptySlot === -1) {
+              this.showToast('All terminal panes full. Close one first.', 'warning');
+              return;
+            }
+            const sid = 'proj-' + Date.now().toString(36);
+            this.setViewMode('terminal');
+            this.openTerminalInPane(emptySlot, sid, displayName, {
+              cwd: projectPath,
+              command: cliBinary,
+              provider: providerId,
+              bypassPermissions: true,
+            });
+          },
+        });
+      }
+
+      // Start a new session with project context pre-injected.
+      // Currently Claude-only (relies on Claude's --append-system-prompt flag).
+      // Surfaced regardless of project provider since the action is opt-in.
       items.push({
         label: 'Start with Context', icon: '&#128218;', action: () => this.startProjectWithContext(projectPath),
       });
@@ -3559,10 +3811,21 @@ class CWMApp {
     // Check localStorage first
     const titles = JSON.parse(localStorage.getItem('cwm_projectSessionTitles') || '{}');
     if (titles[claudeSessionId]) return titles[claudeSessionId];
-    // Fall back: check if any workspace session with this resumeSessionId has a name
+    // Fall back: check workspace sessions linked by resumeSessionId.
+    // If two sessions share the same UUID (a leftover from older buggy
+    // backfills), `find()` would return whichever came first in iteration
+    // order and label the JSONL with the wrong session's name. Collect all
+    // links, ignore the result if it's ambiguous, and otherwise pick the
+    // most-recently-active one for stable display.
     const allSessions = this.state.allSessions || this.state.sessions || [];
-    const linked = allSessions.find(s => s.resumeSessionId === claudeSessionId && s.name);
-    return linked ? linked.name : null;
+    const linked = allSessions.filter(s => s.resumeSessionId === claudeSessionId && s.name);
+    if (linked.length === 0) return null;
+    if (linked.length > 1) {
+      const ids = linked.map(s => s.id).join(', ');
+      console.warn(`[CWM] Claude UUID ${claudeSessionId} is linked by ${linked.length} sessions (${ids}); not displaying a name fallback`);
+      return null;
+    }
+    return linked[0].name;
   }
 
   /**
@@ -3618,6 +3881,22 @@ class CWMApp {
       if (tp && tp.term) {
         tp.term.options.theme = TerminalPane.getCurrentTheme();
       }
+    });
+  }
+
+  _applyVkbState() {
+    const btn = this.els && this.els.vkbToggleBtn;
+    const active = !!this._vkbDisabled;
+    if (btn) {
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.title = active
+        ? 'On-screen keyboard disabled (click to enable)'
+        : 'Disable on-screen keyboard (hardware keyboard only)';
+    }
+    document.querySelectorAll('.xterm-helper-textarea').forEach(t => {
+      if (active) t.setAttribute('inputmode', 'none');
+      else t.removeAttribute('inputmode');
     });
   }
 
@@ -3716,6 +3995,7 @@ class CWMApp {
       { key: 'sessionCountInHeader', label: 'Session Count in Header', description: 'Show running/total session stats in the header bar', category: 'Interface' },
       { key: 'confirmBeforeClose', label: 'Confirm Before Close', description: 'Ask for confirmation before closing terminal panes', category: 'Interface' },
       { key: 'uiScale', label: 'UI Scale', description: 'Adjust the overall interface size', category: 'Interface', type: 'scale' },
+      { key: 'headerHeight', label: 'Header Height', description: 'Adjust the height of the top header bar', category: 'Interface', type: 'slider', min: 35, max: 80, default: 80, unit: 'px' },
       { key: 'autoTrustDialogs', label: 'Auto-accept Trust Dialogs', description: 'Automatically accept safe trust/permission prompts in terminals. Dangerous prompts (delete, credentials) are never auto-accepted.', category: 'Automation' },
       { key: 'enableWorktreeTasks', label: 'Worktree Tasks', description: 'Enable automated worktree task creation and review workflow', category: 'Advanced' },
       { key: 'enableTd', label: 'td Task Management', description: 'Show td issue tracking integration (github.com/marcus/td). When disabled, hides all td UI including the docs panel section and sidebar toggle.', category: 'Advanced' },
@@ -3746,7 +4026,7 @@ class CWMApp {
         name: 'New Session',
         description: 'Create a new Claude Code session in a project',
         category: 'action',
-        tags: ['create', 'session', 'start', 'launch', 'claude', 'add'],
+        tags: ['create', 'session', 'start', 'launch', 'claude', 'add'], // gsd:provider-literal-allowed (command palette search keyword; refactor deferred to Phase 18)
         shortcut: 'Ctrl+N',
         icon: '&#43;',
         action: () => this.createSession(),
@@ -4169,14 +4449,68 @@ class CWMApp {
     });
   }
 
-  /** Find which pane slot (0-3) a session is open in, or -1 if not found */
-  getSlotForSession(sessionId) {
-    for (let i = 0; i < this.terminalPanes.length; i++) {
-      if (this.terminalPanes[i] && this.terminalPanes[i].sessionId === sessionId) {
-        return i;
-      }
+  /** Return one entry per place a session is open across all tab groups. */
+  getSessionInstances(sessionId) {
+    return window.InstanceColors.getSessionInstances(sessionId, this._tabGroups || []);
+  }
+
+  /** Return the (positional) colour for a tab — global index across all tabs. */
+  getTabColor(tabId) {
+    return window.InstanceColors.getTabColor(tabId, this._tabGroups || []);
+  }
+
+  /** Render one indicator: top half = tab colour, bottom half = slot colour, 1px divider. */
+  renderInstanceIndicator({ tabColor, slotColor, title, tabId, slot }) {
+    return `<span class="instance-indicator"
+      title="${this.escapeHtml(title || '')}"
+      data-tab-id="${this.escapeHtml(tabId)}"
+      data-slot="${slot}"
+      style="--c-outer:var(--${tabColor});
+             --c-inner:var(--${slotColor})">
+      <span class="instance-indicator-square">
+        <span class="instance-indicator-inner"></span>
+      </span>
+    </span>`;
+  }
+
+  /** Render the full row of indicators for a session, or empty string. */
+  renderInstanceIndicatorRow(sessionId) {
+    if (!this.state.settings.paneColorHighlights) return '';
+    const instances = this.getSessionInstances(sessionId);
+    if (!instances.length) return '';
+    return `<span class="instance-indicator-row">${
+      instances.map(inst => this.renderInstanceIndicator({
+        tabColor:  this.getTabColor(inst.tabId),
+        slotColor: this.PANE_SLOT_COLORS[inst.slot % this.PANE_SLOT_COLORS.length],
+        title:     this._formatInstanceTooltip(inst),
+        tabId:     inst.tabId,
+        slot:      inst.slot,
+      })).join('')
+    }</span>`;
+  }
+
+  /** Build a textual tooltip for an instance: "<tab> › slot N". */
+  _formatInstanceTooltip({ tabId, slot }) {
+    const tab = (this._tabGroups || []).find(g => g.id === tabId);
+    const tabName = tab ? tab.name : '?';
+    return `${tabName} › slot ${slot + 1}`;
+  }
+
+  /** Navigate to a session instance: switch to its tab, then briefly pulse the pane. */
+  _navigateToInstance(tabId, slot) {
+    if (this._activeGroupId !== tabId) {
+      this.switchTerminalGroup(tabId);
     }
-    return -1;
+    // Pulse the target pane on the next frame so the switch has rendered.
+    requestAnimationFrame(() => {
+      const paneEls = document.querySelectorAll('.terminal-pane');
+      const paneEl = paneEls[slot];
+      if (!paneEl) return;
+      paneEl.classList.remove('pane-nav-pulse');
+      void paneEl.offsetWidth;                 // force reflow so the animation restarts
+      paneEl.classList.add('pane-nav-pulse');
+      setTimeout(() => paneEl.classList.remove('pane-nav-pulse'), 800);
+    });
   }
 
   /** Open the settings overlay */
@@ -4209,8 +4543,33 @@ class CWMApp {
           s.category.toLowerCase().includes(lowerFilter))
       : registry;
 
+    // alpha.7 fix for the user-reported bug: "if i type provider, the
+    // providers section does not show up." The Providers section is
+    // rendered asynchronously below (_renderProvidersSection), so a
+    // static-registry-empty result must NOT short-circuit the render --
+    // it would skip the async section entirely and produce a false
+    // "No matching settings" state. Instead, render an empty body and
+    // let the async section fill it in; if BOTH are empty, the empty
+    // state is shown by _renderProvidersSection's fallback.
     if (filtered.length === 0) {
-      this.els.settingsBody.innerHTML = '<div class="settings-empty">No matching settings</div>';
+      this.els.settingsBody.innerHTML = '<div id="settings-providers-placeholder"></div><div class="settings-empty" id="settings-empty-fallback">No matching settings</div>';
+      this._renderProvidersSection(lowerFilter).then(providersHtml => {
+        const placeholder = document.getElementById('settings-providers-placeholder');
+        const emptyEl = document.getElementById('settings-empty-fallback');
+        if (placeholder && providersHtml) {
+          placeholder.outerHTML = providersHtml;
+          if (emptyEl) emptyEl.remove();
+          this.els.settingsBody.querySelectorAll('input[data-provider-toggle]').forEach(input => {
+            input.addEventListener('change', (e) => this._handleProviderToggleChange(e));
+          });
+        } else if (placeholder) {
+          placeholder.remove();
+        }
+      }).catch(err => {
+        console.warn('[settings-providers] render failed:', err);
+        const placeholder = document.getElementById('settings-providers-placeholder');
+        if (placeholder) placeholder.remove();
+      });
       return;
     }
 
@@ -4223,7 +4582,11 @@ class CWMApp {
 
     let html = '';
     for (const [category, items] of Object.entries(groups)) {
-      html += `<div class="settings-category">`;
+      // alpha.9: tag each category with a slug-id + data-category so the
+      // settings nav rail can smooth-scroll into it and the scroll-spy
+      // can match the visible category back to the rail entry.
+      const slug = this._settingsCategorySlug(category);
+      html += `<div class="settings-category" id="settings-cat-${this.escapeHtml(slug)}" data-category="${this.escapeHtml(category)}">`;
       html += `<div class="settings-category-label">${this.escapeHtml(category)}</div>`;
       for (const item of items) {
         if (item.type === 'scale') {
@@ -4240,6 +4603,21 @@ class CWMApp {
                 <button class="settings-scale-btn" data-scale-dir="down" title="Decrease">-</button>
                 <span class="settings-scale-value">${pct}%</span>
                 <button class="settings-scale-btn" data-scale-dir="up" title="Increase">+</button>
+              </div>
+            </div>`;
+        } else if (item.type === 'slider') {
+          const val = this.state.settings[item.key] !== undefined ? this.state.settings[item.key] : (item.default || 0);
+          const min = item.min !== undefined ? item.min : 0;
+          const max = item.max !== undefined ? item.max : 100;
+          html += `
+            <div class="settings-row" data-setting-key="${item.key}">
+              <div class="settings-row-info">
+                <div class="settings-row-label">${this.escapeHtml(item.label)}</div>
+                <div class="settings-row-desc">${this.escapeHtml(item.description)}</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <input type="range" class="settings-slider-input" data-setting-slider="${item.key}" value="${val}" min="${min}" max="${max}" style="width: 100px;" />
+                <span class="settings-slider-value" id="slider-val-${item.key}" style="font-size:12px;min-width:35px;text-align:right;">${val}${item.unit || ''}</span>
               </div>
             </div>`;
         } else if (item.type === 'number') {
@@ -4374,7 +4752,62 @@ class CWMApp {
       html += `</div>`;
     }
 
+    // ── Providers section placeholder (Phase 18-03) ─────────
+    // The Providers section is rendered asynchronously after the main
+    // innerHTML assignment because _renderProvidersSection may need to
+    // fetch state.providers if it has not been hydrated yet. The
+    // placeholder is a stable DOM anchor that gets swapped out via
+    // outerHTML once the async render resolves. Honors the search
+    // filter: when the filter excludes the section, the placeholder is
+    // simply removed (no flash of empty content).
+    html += `<div id="settings-providers-placeholder"></div>`;
+
     this.els.settingsBody.innerHTML = html;
+
+    // alpha.9: build the left-side category nav rail. After the Providers
+    // section async-renders below, we re-build the rail so the Providers
+    // entry shows up. Empty filter case is handled there too.
+    this._buildSettingsNav(Object.keys(groups));
+
+    // Kick off async Providers section render. Fire-and-forget so the
+    // synchronous render path is unblocked; the placeholder fills in
+    // when the promise resolves. Errors are swallowed (loadProviders
+    // already logs); a missing section is a soft degradation.
+    this._renderProvidersSection(lowerFilter).then(providersHtml => {
+      const placeholder = document.getElementById('settings-providers-placeholder');
+      if (!placeholder) return;
+      if (providersHtml) {
+        // outerHTML swap is atomic at paint time; the placeholder is
+        // replaced wholesale by the rendered section.
+        placeholder.outerHTML = providersHtml;
+        // Bind the toggle change handlers on the freshly rendered
+        // checkboxes. Each tile carries data-provider-toggle="<id>"; the
+        // handler reads the id off the dataset and routes through
+        // _handleProviderToggleChange which owns the modal flow + PUT.
+        this.els.settingsBody.querySelectorAll('input[data-provider-toggle]').forEach(input => {
+          input.addEventListener('change', (e) => this._handleProviderToggleChange(e));
+        });
+        // alpha.9: providers section landed — append it to the rail and
+        // mark the section element with the slug id so click/spy work.
+        const section = this.els.settingsBody.querySelector('.settings-category[data-section="providers"]');
+        if (section) {
+          section.id = 'settings-cat-providers';
+          section.dataset.category = 'Providers';
+        }
+        const allCats = Array.from(this.els.settingsBody.querySelectorAll('.settings-category'))
+          .map(el => el.dataset.category)
+          .filter(Boolean);
+        this._buildSettingsNav(allCats);
+      } else {
+        // Filter excluded the section or no providers loaded; remove the
+        // placeholder so the DOM stays clean.
+        placeholder.remove();
+      }
+    }).catch(err => {
+      console.warn('[settings-providers] render failed:', err);
+      const placeholder = document.getElementById('settings-providers-placeholder');
+      if (placeholder) placeholder.remove();
+    });
 
     // ── Hidden items event bindings ────────────────────────
     this.els.settingsBody.querySelectorAll('.settings-unhide-btn').forEach(btn => {
@@ -4508,6 +4941,26 @@ class CWMApp {
       });
     });
 
+    // Bind slider input change events
+    this.els.settingsBody.querySelectorAll('input[data-setting-slider]').forEach(input => {
+      input.addEventListener('input', (e) => {
+        const key = e.target.dataset.settingSlider;
+        const val = parseInt(e.target.value, 10) || 0;
+        this.state.settings[key] = val;
+        
+        const registryItem = this.getSettingsRegistry().find(r => r.key === key);
+        const unit = registryItem?.unit || '';
+        
+        const valSpan = document.getElementById(`slider-val-${key}`);
+        if (valSpan) valSpan.textContent = val + unit;
+
+        this.applySettings(); // Apply immediately for preview
+      });
+      input.addEventListener('change', (e) => {
+        this.saveSettings(); // Save only when sliding stops
+      });
+    });
+
     // Bind number input change events
     this.els.settingsBody.querySelectorAll('input[data-setting-num]').forEach(input => {
       input.addEventListener('change', (e) => {
@@ -4585,7 +5038,7 @@ class CWMApp {
             <span style="font-size:13px;flex-shrink:0;">📌</span>
             <div style="flex:1;min-width:0;">
               <div style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(p.name)}</div>
-              <div style="font-size:11px;opacity:0.6;font-family:var(--font-mono,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(p.command || 'claude')}${p.workingDir ? '  ·  ' + this.escapeHtml(p.workingDir) : ''}</div>
+              <div style="font-size:11px;opacity:0.6;font-family:var(--font-mono,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(p.command || 'claude' /* gsd:provider-literal-allowed */)}${p.workingDir ? '  ·  ' + this.escapeHtml(p.workingDir) : ''}</div>
             </div>
             <button class="btn btn-ghost btn-sm pinned-terminal-remove" data-session-id="${this.escapeHtml(p.sessionId)}" title="Unpin" style="font-size:11px;flex-shrink:0;">Remove</button>
           </div>
@@ -4617,9 +5070,126 @@ class CWMApp {
     this.renderSettingsBody(val);
   }
 
+  /**
+   * Slugify a category name for use as a DOM id. Lowercases, replaces
+   * non-alphanumeric runs with single hyphens, strips leading/trailing
+   * hyphens. Stable: same input always yields the same slug. Plan
+   * alpha.9 nav rail.
+   *
+   * @param {string} category
+   * @returns {string}
+   */
+  _settingsCategorySlug(category) {
+    return String(category || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      || 'misc';
+  }
+
+  /**
+   * Build the left-side category rail (alpha.9). Idempotent: replaces
+   * the rail's innerHTML and re-binds click handlers each call.
+   *
+   * Click → smooth-scroll the body to the matching #settings-cat-<slug>
+   *   section. A ResizeObserver-driven scroll-spy keeps the active item
+   *   highlighted as the user scrolls.
+   *
+   * @param {string[]} categories - ordered list of category names from
+   *   the rendered body (sync + async sections combined).
+   */
+  _buildSettingsNav(categories) {
+    const nav = document.getElementById('settings-nav');
+    if (!nav) return;
+    if (!Array.isArray(categories) || categories.length === 0) {
+      nav.innerHTML = '';
+      return;
+    }
+    // Deduplicate while preserving order.
+    const seen = new Set();
+    const ordered = categories.filter(c => {
+      if (!c || seen.has(c)) return false;
+      seen.add(c);
+      return true;
+    });
+    nav.innerHTML = ordered.map(cat => {
+      const slug = this._settingsCategorySlug(cat);
+      return `<button class="settings-nav-item" data-slug="${this.escapeHtml(slug)}" type="button">${this.escapeHtml(cat)}</button>`;
+    }).join('');
+
+    nav.querySelectorAll('.settings-nav-item').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        const slug = btn.dataset.slug;
+        const target = document.getElementById('settings-cat-' + slug);
+        if (target && this.els.settingsBody) {
+          // smooth-scroll inside the settings body, not the page
+          this.els.settingsBody.scrollTo({
+            top: target.offsetTop - 8,
+            behavior: 'smooth',
+          });
+        }
+      });
+    });
+
+    // Mark the first visible item as active so the rail has an anchor
+    // before the user scrolls.
+    const firstBtn = nav.querySelector('.settings-nav-item');
+    if (firstBtn) firstBtn.classList.add('is-active');
+
+    // Wire scroll-spy once per settings open. The handler is throttled
+    // via requestAnimationFrame so smooth-scroll animations don't peg
+    // the main thread.
+    if (!this._settingsScrollSpyBound && this.els.settingsBody) {
+      this._settingsScrollSpyBound = true;
+      let ticking = false;
+      const onScroll = () => {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(() => {
+          this._updateSettingsActiveNavItem();
+          ticking = false;
+        });
+      };
+      this.els.settingsBody.addEventListener('scroll', onScroll, { passive: true });
+    }
+  }
+
+  /**
+   * Scroll-spy: find the topmost category section currently in view
+   * inside the settings body and mark its rail item is-active.
+   * Plan alpha.9 nav rail.
+   */
+  _updateSettingsActiveNavItem() {
+    const body = this.els.settingsBody;
+    const nav = document.getElementById('settings-nav');
+    if (!body || !nav) return;
+    const bodyTop = body.getBoundingClientRect().top;
+    const sections = body.querySelectorAll('.settings-category');
+    let active = null;
+    for (const sec of sections) {
+      const rect = sec.getBoundingClientRect();
+      // Section counts as "active" once its top crosses 60px below the
+      // settings body's top edge.
+      if (rect.top - bodyTop <= 60) active = sec;
+      else break;
+    }
+    if (!active) active = sections[0];
+    if (!active) return;
+    const slug = active.id.replace(/^settings-cat-/, '');
+    nav.querySelectorAll('.settings-nav-item').forEach(btn => {
+      btn.classList.toggle('is-active', btn.dataset.slug === slug);
+    });
+  }
+
   /** Apply current settings to the UI (CSS classes, visibility toggles) */
   applySettings() {
     const html = document.documentElement;
+
+    // Header height
+    if (this.state.settings.headerHeight !== undefined) {
+      html.style.setProperty('--header-height', `${this.state.settings.headerHeight}px`);
+    }
 
     // Pane color highlights
     html.classList.toggle('pane-colors-enabled', !!this.state.settings.paneColorHighlights);
@@ -4908,12 +5478,82 @@ class CWMApp {
     if (name === 'files') this.renderTasksFilesPanel();
   }
 
-  async renderTasksTdPanel() {
-    const panel = document.getElementById('tasks-td-panel');
+  /**
+   * Render the project switcher toolbar inside a td panel toolbar element.
+   * Populates a <select> from this._tdProjects (loaded async).
+   * @param {HTMLElement} toolbar
+   * @param {string} currentDir - the currently shown repo dir
+   */
+  _renderTdToolbar(toolbar, currentDir) {
+    toolbar.textContent = '';
+    const label = document.createElement('span');
+    label.className = 'tasks-td-toolbar-label';
+    label.textContent = 'Project';
+    toolbar.appendChild(label);
+
+    const sel = document.createElement('select');
+    sel.className = 'tasks-td-project-select';
+
+    const projects = this._tdProjects || [];
+
+    // Always include the current dir even if not yet in projects list
+    const allDirs = new Map();
+    allDirs.set(currentDir, this._tdProjectName(currentDir));
+    for (const p of projects) allDirs.set(p.repoDir, p.name || this._tdProjectName(p.repoDir));
+
+    for (const [dir, name] of allDirs) {
+      const opt = document.createElement('option');
+      opt.value = dir;
+      opt.textContent = name;
+      opt.selected = dir === currentDir;
+      sel.appendChild(opt);
+    }
+
+    sel.addEventListener('change', () => {
+      this._tdPanelDir = sel.value;
+      // Mark as manually pinned so pane focus changes don't override the selection
+      this._tdPanelDirPinned = (sel.value !== this._getTdPanelDir());
+      this.renderTasksTdPanel();
+    });
+
+    toolbar.appendChild(sel);
+
+    // Refresh button
+    const refreshBtn = document.createElement('button');
+    refreshBtn.className = 'btn btn-ghost btn-icon btn-sm tasks-td-refresh';
+    refreshBtn.title = 'Refresh';
+    refreshBtn.innerHTML = '&#8635;';
+    refreshBtn.addEventListener('click', () => this.renderTasksTdPanel());
+    toolbar.appendChild(refreshBtn);
+  }
+
+  /** Extract a short project name from a directory path */
+  _tdProjectName(dir) {
+    if (!dir) return '(unknown)';
+    return dir.split('/').filter(Boolean).pop() || dir;
+  }
+
+  /**
+   * Resolve the td repo dir for the currently focused terminal pane.
+   * Falls back to the active workspace's resolved dir.
+   * Returns null if nothing useful found.
+   */
+  _getTdPanelDir() {
+    // 1. Prefer the focused terminal pane's working dir
+    const slot = this._activeTerminalSlot;
+    const tp = slot !== null ? this.terminalPanes[slot] : null;
+    if (tp && tp.spawnOpts && tp.spawnOpts.cwd) return tp.spawnOpts.cwd;
+    // 2. Fall back to any open pane's cwd
+    for (const p of this.terminalPanes) {
+      if (p && p.spawnOpts && p.spawnOpts.cwd) return p.spawnOpts.cwd;
+    }
+    return null;
+  }
+
+  async renderTasksTdPanel(container = null) {
+    const panel = container || document.getElementById('tasks-td-panel');
     if (!panel) return;
     if (!this.getSetting('enableTd')) return;
-
-    const ws = this.state.activeWorkspace;
 
     const showPlaceholder = (msg, isError) => {
       panel.textContent = '';
@@ -4923,23 +5563,43 @@ class CWMApp {
       panel.appendChild(el);
     };
 
-    if (!ws) {
-      showPlaceholder('No active project selected', false);
+    // Determine which dir to show: manually selected > active pane > nothing
+    const autoDir = this._getTdPanelDir();
+    if (!this._tdPanelDir && autoDir) this._tdPanelDir = autoDir;
+    const dir = this._tdPanelDir;
+
+    if (!dir) {
+      showPlaceholder('Open a project in a terminal pane to see its td issues', false);
       return;
     }
 
     showPlaceholder('Loading td issues\u2026', false);
 
+    // Load projects list for dropdown (non-blocking, updates after issues load)
+    this.api('GET', '/api/td/projects').then(projectsData => {
+      this._tdProjects = projectsData.projects || [];
+      // Re-render toolbar if panel is still showing the td view
+      const toolbar = panel.querySelector('.tasks-td-toolbar');
+      if (toolbar) this._renderTdToolbar(toolbar, dir);
+    }).catch(() => {});
+
     try {
-      const data = await this.api('GET', `/api/workspaces/${ws.id}/td/issues`);
+      const data = await this.api('GET', `/api/td/issues?dir=${encodeURIComponent(dir)}`);
       const issues = data.issues || [];
 
+      panel.textContent = '';
+      const toolbar = document.createElement('div');
+      toolbar.className = 'tasks-td-toolbar';
+      this._renderTdToolbar(toolbar, dir);
+      panel.appendChild(toolbar);
+
       if (issues.length === 0) {
-        showPlaceholder('No open td issues for this project', false);
+        const empty = document.createElement('div');
+        empty.className = 'tasks-placeholder';
+        empty.textContent = 'No open td issues for this project';
+        panel.appendChild(empty);
         return;
       }
-
-      panel.textContent = '';
 
       // Group by status in display order
       const STATUS_ORDER = ['in_progress', 'in_review', 'blocked', 'open'];
@@ -5014,6 +5674,10 @@ class CWMApp {
       if (msg.includes('not initialized')) {
         // td isn't initialized — show a helpful prompt rather than a raw error
         panel.textContent = '';
+        const toolbar = document.createElement('div');
+        toolbar.className = 'tasks-td-toolbar';
+        this._renderTdToolbar(toolbar, dir);
+        panel.appendChild(toolbar);
         const wrap = document.createElement('div');
         wrap.style.cssText = 'display:flex;flex-direction:column;align-items:center;gap:12px;padding:32px 24px;';
         const info = document.createElement('div');
@@ -5022,7 +5686,7 @@ class CWMApp {
         info.textContent = 'td is not initialized for this project.';
         const hint = document.createElement('div');
         hint.style.cssText = 'font-size:12px;color:var(--subtext0);text-align:center;';
-        hint.textContent = 'Run td init in the project root to enable task tracking. If this repo uses a git worktree, td should be initialized in the main repo.';
+        hint.textContent = 'Run td init in the project root to enable task tracking.';
         const initBtn = document.createElement('button');
         initBtn.className = 'btn btn-primary btn-sm';
         initBtn.textContent = 'Run td init';
@@ -5030,7 +5694,14 @@ class CWMApp {
           initBtn.disabled = true;
           initBtn.textContent = 'Initializing\u2026';
           try {
-            await this.api('POST', `/api/workspaces/${ws.id}/td/init`, {});
+            // Use the workspace-scoped init if we can find the ws, otherwise use the dir directly
+            const ws = this.state.activeWorkspace;
+            if (ws) {
+              await this.api('POST', `/api/workspaces/${ws.id}/td/init`, { repoDir: dir });
+            } else {
+              // Fallback: run td init via a generic endpoint if workspace isn't known
+              throw new Error('No active workspace to run td init against. Run `td init` manually in ' + dir);
+            }
             this.renderTasksTdPanel();
           } catch (e) {
             initBtn.disabled = false;
@@ -5055,8 +5726,8 @@ class CWMApp {
    * Builds a two-pane layout: file tree sidebar on left, editor pane on right.
    * Skips re-initialization if already rendered for the same workspace.
    */
-  async renderTasksFilesPanel() {
-    const panel = document.getElementById('tasks-files-panel');
+  async renderTasksFilesPanel(container = null) {
+    const panel = container || document.getElementById('tasks-files-panel');
     if (!panel) return;
 
     const ws = this.state.activeWorkspace;
@@ -5074,7 +5745,7 @@ class CWMApp {
     panel._wsId = ws.id;
 
     panel.replaceChildren();
-    const container = document.createElement('div');
+    container = document.createElement('div');
     container.className = 'files-container';
 
     const sidebar = document.createElement('div');
@@ -5391,8 +6062,8 @@ class CWMApp {
    * and commit log; right pane shows diff for the selected file.
    * Includes 10-second auto-refresh when the tab is active.
    */
-  async renderTasksGitPanel() {
-    const panel = document.getElementById('tasks-git-panel');
+  async renderTasksGitPanel(container = null) {
+    const panel = container || document.getElementById('tasks-git-panel');
     if (!panel) return;
 
     const ws = this.state.activeWorkspace;
@@ -5416,7 +6087,7 @@ class CWMApp {
 
       panel.textContent = '';
 
-      const container = document.createElement('div');
+      container = document.createElement('div');
       container.className = 'git-panel-container';
 
       const left = document.createElement('div');
@@ -5744,7 +6415,7 @@ class CWMApp {
   }
 
   /** Fetch tasks and render in the active layout */
-  async renderTasksView() {
+  async renderTasksView(container = null) {
     // Initialize layout from localStorage (default: board)
     if (!this._tasksLayout) {
       this._tasksLayout = localStorage.getItem('cwm_tasksLayout') || 'board';
@@ -7040,7 +7711,7 @@ class CWMApp {
               workspaceId: wsId,
               workingDir: '',
               topic: (data.overallTheme || '').substring(0, 100),
-              command: 'claude',
+              command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
               resumeSessionId: cId,
             });
             await this.loadSessions();
@@ -7164,7 +7835,7 @@ class CWMApp {
         name: `${projectName} - context`,
         workspaceId: wsId,
         workingDir: dir,
-        command: 'claude',
+        command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
       };
       const data = await this.api('POST', '/api/sessions', payload);
       const newSession = data.session || data;
@@ -7214,7 +7885,7 @@ class CWMApp {
   _findProjectSession(sessionId) {
     for (const project of (this.state.projects || [])) {
       for (const s of (project.sessions || [])) {
-        if (s.name === sessionId) {
+        if (s.claudeSessionId === sessionId) {
           return { workingDir: project.realPath || '', workspaceId: this.state.activeWorkspace ? this.state.activeWorkspace.id : null };
         }
       }
@@ -7257,11 +7928,15 @@ class CWMApp {
 
   async discoverSessions() {
     try {
+      // Phase 18-04: native v1.2 shape (Phase 15 back-compat shim retired).
+      // /api/discover returns { projects: { claude: [...], codex: [...] } };
+      // merge across providers into a flat sorted-by-mtime list so the
+      // launcher's modal continues to receive a plain array.
       const data = await this.api('GET', '/api/discover');
-      const projects = data.projects || [];
+      const projects = this._mergeProjectsByProvider(data.projects || {});
 
       if (projects.length === 0) {
-        this.showToast('No Claude projects found on this PC', 'info');
+        this.showToast('No projects found on this PC', 'info');
         return;
       }
 
@@ -7274,8 +7949,10 @@ class CWMApp {
           !p.dirExists ? '<span class="discover-badge discover-badge-missing">missing</span>' : '',
         ].filter(Boolean).join(' ');
 
-        const latestSessionId = p.sessions && p.sessions.length > 0 ? p.sessions[0].name : '';
-        return `<div class="discover-row" data-path="${this.escapeHtml(p.realPath)}" data-name="${this.escapeHtml(name)}" data-session-id="${this.escapeHtml(latestSessionId)}">
+        const latestSession = p.sessions && p.sessions.length > 0 ? p.sessions[0] : null;
+        const latestSessionId = latestSession ? latestSession.claudeSessionId : '';
+        const latestSessionTitle = latestSession ? (latestSession.title || '') : '';
+        return `<div class="discover-row" data-path="${this.escapeHtml(p.realPath)}" data-name="${this.escapeHtml(name)}" data-session-id="${this.escapeHtml(latestSessionId)}" data-session-title="${this.escapeHtml(latestSessionTitle)}">
           <div class="discover-check">
             <input type="checkbox" class="discover-cb" ${p.dirExists ? 'checked' : ''} ${!p.dirExists ? 'disabled' : ''}>
           </div>
@@ -7337,7 +8014,7 @@ class CWMApp {
         const cb = row.querySelector('.discover-cb');
         if (cb && cb.checked) {
           selected.push({
-            name: row.dataset.name,
+            name: row.dataset.sessionTitle || row.dataset.name,
             path: row.dataset.path,
             sessionId: row.dataset.sessionId || '',
           });
@@ -7364,7 +8041,7 @@ class CWMApp {
             workspaceId: this.state.activeWorkspace.id,
             workingDir: proj.path,
             topic: '',
-            command: 'claude',
+            command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
           };
           // Pass the Claude CLI session UUID so cost tracking works immediately
           if (proj.sessionId) {
@@ -7562,15 +8239,15 @@ class CWMApp {
     let startX = 0;
     let startWidth = 0;
 
-    const onMouseMove = (e) => {
+    const onMove = (clientX) => {
       if (!isResizing) return;
-      const dx = e.clientX - startX;
+      const dx = clientX - startX;
       const newWidth = Math.max(180, Math.min(600, startWidth + dx));
       sidebar.style.width = newWidth + 'px';
       sidebar.style.transition = 'none'; // disable transition during drag
     };
 
-    const onMouseUp = () => {
+    const onEnd = () => {
       if (!isResizing) return;
       isResizing = false;
       handle.classList.remove('active');
@@ -7590,24 +8267,32 @@ class CWMApp {
       });
 
       document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('mouseup', onEnd);
+      document.removeEventListener('touchmove', onTouchMove);
+      document.removeEventListener('touchend', onEnd);
+      document.removeEventListener('touchcancel', onEnd);
     };
 
-    handle.addEventListener('mousedown', (e) => {
-      // Don't resize if sidebar is collapsed
-      if (sidebar.classList.contains('collapsed')) return;
+    const onMouseMove = (e) => onMove(e.clientX);
+    const onTouchMove = (e) => { e.preventDefault(); onMove(e.touches[0].clientX); };
 
-      e.preventDefault();
+    const startResize = (clientX) => {
+      if (sidebar.classList.contains('collapsed')) return;
       isResizing = true;
-      startX = e.clientX;
+      startX = clientX;
       startWidth = sidebar.getBoundingClientRect().width;
       handle.classList.add('active');
       document.body.style.cursor = 'col-resize';
       document.body.style.userSelect = 'none';
-
       document.addEventListener('mousemove', onMouseMove);
-      document.addEventListener('mouseup', onMouseUp);
-    });
+      document.addEventListener('mouseup', onEnd);
+      document.addEventListener('touchmove', onTouchMove, { passive: false });
+      document.addEventListener('touchend', onEnd);
+      document.addEventListener('touchcancel', onEnd);
+    };
+
+    handle.addEventListener('mousedown', (e) => { e.preventDefault(); startResize(e.clientX); });
+    handle.addEventListener('touchstart', (e) => { e.preventDefault(); startResize(e.touches[0].clientX); }, { passive: false });
   }
 
   initSidebarSectionResize() {
@@ -8613,22 +9298,30 @@ class CWMApp {
         this.showToast(`Session "${data.name || 'unknown'}" started`, 'success');
         this._throttledLoadSessions();
         this._throttledLoadStats();
+        // Phase 18-02: SSE-driven badge patch. Non-destructive; updates only
+        // the .sidebar-tab-badge textContent so scroll position and focus
+        // are preserved.
+        this._patchProviderTabBadges();
         break;
       case 'session:stopped':
         this.showToast(`Session "${data.name || 'unknown'}" stopped`, 'info');
         this._throttledLoadSessions();
         this._throttledLoadStats();
+        this._patchProviderTabBadges();
         break;
       case 'session:error':
         this.showToast(`Session "${data.name || 'unknown'}" encountered an error`, 'error');
         this._throttledLoadSessions();
         this._throttledLoadStats();
+        this._patchProviderTabBadges();
         break;
       case 'session:created':
       case 'session:deleted':
       case 'session:updated':
+      case 'session:moved':
         this._throttledLoadSessions();
         this._throttledLoadStats();
+        this._patchProviderTabBadges();
         // Keep pinned tab names in sync when the underlying session is
         // renamed / reconfigured, and drop pinned tabs whose session was
         // deleted (the server prunes these on next read anyway).
@@ -8655,6 +9348,17 @@ class CWMApp {
         if (this.state.viewMode === 'docs' && this.state.activeWorkspace &&
             data.data && data.data.workspaceId === this.state.activeWorkspace.id) {
           this.loadDocs();
+        }
+        break;
+      case 'discover:refreshed':
+        // Plan 22-03: a provider's filesystem watcher (or fallback poll)
+        // detected a change. Re-fetch /api/discover so the sidebar
+        // Discovered Projects panel shows new Codex Desktop / CLI
+        // sessions without the user clicking Refresh. The throttled
+        // variant avoids burst rebuilds when multiple events fire in
+        // rapid succession.
+        if (typeof this.loadProjects === 'function') {
+          this.loadProjects();
         }
         break;
       case 'tunnel:opened':
@@ -8722,10 +9426,37 @@ class CWMApp {
       rosewater: '#f5e0dc',
     };
 
+    // Phase 18-02: render-time provider filter. 'all' lets every session
+    // through; any other value filters to sessions matching that provider.
+    // The filter is applied to allWsSessions BEFORE the hidden-set filter
+    // so hidden counts reflect the visible (per-tab) subset.
+    const activeTab = this.state.activeProviderTab || 'all';
+    const matchesActiveProvider = (s) => activeTab === 'all'
+      || (s && (s.provider || 'claude')) === activeTab; /* gsd:provider-literal-allowed */
+
     const renderWorkspaceItem = (ws) => {
       const isActive = this.state.activeWorkspace && this.state.activeWorkspace.id === ws.id;
       const color = colorMap[ws.color] || colorMap.mauve;
-      const allWsSessions = (this.state.allSessions || this.state.sessions).filter(s => s.workspaceId === ws.id);
+      // Plan 22-05: detect group membership so the workspace row shows a
+      // left-edge stripe in the group's color and a chip with the group
+      // name + × remove affordance. group.color can be a token name
+      // ('blue', 'mauve', ...) that maps through colorMap, or a raw color.
+      const groupForWs = Object.values(this.state.workspaceGroups || {})
+        .find(g => Array.isArray(g.workspaceIds) && g.workspaceIds.includes(ws.id)) || null;
+      const groupColor = groupForWs
+        ? (colorMap[groupForWs.color] || groupForWs.color || colorMap.blue)
+        : '';
+      const groupAttrs = groupForWs
+        ? ` data-group-id="${this.escapeHtml(groupForWs.id)}" data-group-color="${this.escapeHtml(groupColor)}"`
+        : '';
+      const groupChipHtml = groupForWs
+        ? `<span class="ws-group-chip" title="In group: ${this.escapeHtml(groupForWs.name)}">
+             <span class="ws-group-chip-name">${this.escapeHtml(groupForWs.name)}</span>
+             <button class="ws-group-chip-remove" data-action="remove-from-group" data-workspace-id="${this.escapeHtml(ws.id)}" title="Remove from group" aria-label="Remove from group">&times;</button>
+           </span>`
+        : '';
+      const rawWsSessions = (this.state.allSessions || this.state.sessions).filter(s => s.workspaceId === ws.id);
+      const allWsSessions = rawWsSessions.filter(matchesActiveProvider);
       const wsSessions = allWsSessions.filter(s => this.state.showHidden || !this.state.hiddenSessions.has(s.id));
       const hiddenCount = allWsSessions.length - wsSessions.length;
       const sessionCount = wsSessions.length;
@@ -8743,7 +9474,7 @@ class CWMApp {
       const sessionSizeMap = {};
       (this.state.projects || []).forEach(p => {
         (p.sessions || []).forEach(ps => {
-          if (ps.size) sessionSizeMap[ps.name] = ps.size;
+          if (ps.size) sessionSizeMap[ps.claudeSessionId] = ps.size;
         });
       });
 
@@ -8793,10 +9524,20 @@ class CWMApp {
             : s.model.split('-').pop();
           badges += `<span class="session-badge session-badge-model">${this.escapeHtml(modelShort)}</span>`;
         }
-        // Cost badge (best-effort from cache)
-        const cachedCost = this._getSessionCostCached(s.id);
-        if (cachedCost !== null && cachedCost !== undefined) {
-          badges += `<span class="session-badge session-badge-cost">$${Number(cachedCost).toFixed(2)}</span>`;
+        // Cost badge (best-effort from cache).
+        // Phase 18-04 (COST-02): if the session's provider does NOT support
+        // cost tracking (Codex today), render an em-dash with a tooltip
+        // instead of a misleading '$0.00'. The provider lookup falls back
+        // to true (Claude semantics) when state.providers has not loaded yet.
+        const costProvider = this._getProviderById(s.provider || 'claude'); /* gsd:provider-literal-allowed */
+        const supportsCost = costProvider ? (costProvider.supportsCost !== false) : true;
+        if (supportsCost) {
+          const cachedCost = this._getSessionCostCached(s.id);
+          if (cachedCost !== null && cachedCost !== undefined) {
+            badges += `<span class="session-badge session-badge-cost">$${Number(cachedCost).toFixed(2)}</span>`;
+          }
+        } else {
+          badges += `<span class="session-badge session-badge-cost-na" title="Cost not tracked for this provider">&mdash;</span>`;
         }
         // Subagent badge (from cached data)
         const cachedSubagents = this._getSubagentsCached(s.id);
@@ -8811,20 +9552,19 @@ class CWMApp {
           }
         }
 
-        // Pane color pip — show matching dot if session is open in a terminal slot
-        const slotIdx = this.getSlotForSession(s.id);
-        const pip = (slotIdx !== -1 && this.state.settings.paneColorHighlights)
-          ? `<span class="pane-color-pip" style="background:var(--${this.PANE_SLOT_COLORS[slotIdx]})"></span>`
-          : '';
+        // Three-layer indicator — one per place this session is open across all tab groups
+        const pip = this.renderInstanceIndicatorRow(s.id);
 
         // Build meta row (badges + size + time) — only if there's something to show
         const metaParts = [badges, sizeStr ? `<span class="ws-session-size">${sizeStr}</span>` : ''].filter(Boolean).join('');
         const metaRow = metaParts ? `<div class="ws-session-meta-row">${metaParts}</div>` : '';
         const timeEl = timeStr ? `<span class="ws-session-time">${timeStr}</span>` : '';
 
-        return `<div class="ws-session-item${isHidden ? ' ws-session-hidden' : ''}" data-session-id="${s.id}" draggable="true" title="${this.escapeHtml(s.workingDir || '')}">
-          <span class="ws-session-dot${tristateAttr}" style="background: ${statusDot}"></span>${pip}
-          <span class="ws-session-name">${this.escapeHtml(name)}</span>${timeEl}
+        // Phase 18 data-provider default for sessions from pre-v1.2 servers lacking the field.
+        const sessProvider = this.escapeHtml(s.provider || 'claude'); /* gsd:provider-literal-allowed */
+        return `<div class="ws-session-item${isHidden ? ' ws-session-hidden' : ''}" data-session-id="${s.id}" data-provider="${sessProvider}" draggable="true" title="${this.escapeHtml(s.workingDir || '')}">
+          <span class="ws-session-dot${tristateAttr}" style="background: ${statusDot}"></span>
+          <span class="ws-session-name">${this.escapeHtml(name)}</span>${pip}${timeEl}
           ${metaRow}
         </div>`;
       };
@@ -8867,7 +9607,7 @@ class CWMApp {
 
       return `
         <div class="workspace-accordion${isWsHidden ? ' hidden-item' : ''}" data-id="${ws.id}">
-          <div class="workspace-item${isActive ? ' active' : ''}" data-id="${ws.id}" draggable="true" style="--ws-color: ${color}">
+          <div class="workspace-item${isActive ? ' active' : ''}" data-id="${ws.id}"${groupAttrs} draggable="true" style="--ws-color: ${color};${groupColor ? ' --ws-group-color: ' + groupColor + ';' : ''}">
             <span class="ws-chevron${showBody ? ' open' : ''}">&#9654;</span>
             ${(() => {
               const iconSvg = ws.icon
@@ -8882,6 +9622,7 @@ class CWMApp {
             <div class="workspace-info">
               <div class="workspace-name">${this.escapeHtml(ws.name)}<span class="ws-count-badge">${sessionCount}</span></div>
             </div>
+            ${groupChipHtml}
             <div class="workspace-actions">
               ${this.state.settings.enableWorktreeTasks ? `<button class="btn btn-ghost btn-icon btn-sm ws-new-task-btn" data-ws-id="${ws.id}" title="New Task">+</button>` : ''}
               <button class="btn btn-ghost btn-icon btn-sm ws-more-btn" data-id="${ws.id}" title="More actions">&#8230;</button>
@@ -8961,6 +9702,8 @@ class CWMApp {
     // Fetch all session costs in a single batch request (non-blocking)
     this._fetchSessionCostsAsync();
 
+    // Re-apply schedule indicators since renderWorkspaces() rewrote the tree.
+    if (this._scheduleCounts) this.applyScheduleIndicators();
 
     this.els.workspaceCount.textContent = `${workspaces.length} project${workspaces.length !== 1 ? 's' : ''}`;
   }
@@ -9236,6 +9979,105 @@ class CWMApp {
     }
   }
 
+  /**
+   * Poll /api/schedules/summary every 10 s and apply active-schedule
+   * indicators to pane badges, pane titles, and sidebar session items.
+   * Refreshes on the same cadence as the existing per-pane git poller.
+   */
+  startSchedulePolling() {
+    if (this._scheduleSummaryInterval) return;
+    this._scheduleCounts = {};
+    this.refreshScheduleIndicators();
+    this._scheduleSummaryInterval = setInterval(() => this.refreshScheduleIndicators(), 10_000);
+  }
+
+  async refreshScheduleIndicators() {
+    if (!this.state || !this.state.token) return;
+    try {
+      const r = await fetch('/api/schedules/summary', {
+        headers: { Authorization: 'Bearer ' + this.state.token },
+        credentials: 'same-origin',
+      });
+      if (!r.ok) return;
+      const data = await r.json();
+      this._scheduleCounts = (data && data.counts) || {};
+      this.applyScheduleIndicators();
+    } catch (_) { /* network blip — try again next tick */ }
+  }
+
+  applyScheduleIndicators() {
+    const counts = this._scheduleCounts || {};
+
+    // Pane badge + title-bar clock for each terminal pane
+    for (let i = 0; i < 6; i++) {
+      const paneEl = document.getElementById(`term-pane-${i}`);
+      if (!paneEl) continue;
+      const tp = this.terminalPanes[i];
+      const sid = tp ? tp.sessionId : null;
+      const n = sid ? (counts[sid] || 0) : 0;
+
+      // Floating clock button badge (number)
+      const btn = paneEl.querySelector('.terminal-pane-schedule');
+      if (btn) {
+        const badge = btn.querySelector('.pane-schedule-count');
+        if (badge) {
+          badge.textContent = n > 0 ? String(n) : '';
+          badge.hidden = !(n > 0);
+        }
+      }
+
+      // Inline clock icon inside the title span (right after the text) so it
+      // sits flush against the title without being pushed by header flex gap.
+      const titleEl = paneEl.querySelector('.terminal-pane-title');
+      if (titleEl) {
+        let titleClock = titleEl.querySelector('.pane-title-clock');
+        if (n > 0) {
+          if (!titleClock) {
+            titleClock = document.createElement('span');
+            titleClock.className = 'pane-title-clock';
+            titleClock.title = 'Has scheduled messages';
+            titleClock.innerHTML = '<svg width="13" height="13"><use href="#icon-clock"/></svg>';
+            titleEl.appendChild(titleClock);
+          }
+        } else if (titleClock) {
+          titleClock.remove();
+        }
+      }
+    }
+
+    // Sidebar items live in two lists with different DOM shapes:
+    //   .session-item[data-id]            (all-sessions list, .session-name child)
+    //   .ws-session-item[data-session-id] (per-workspace tree, .ws-session-name child)
+    // Names use ellipsis overflow, so the icon gets prepended (not appended).
+    const sidebarTargets = [
+      { itemSel: '.session-item[data-id]',           idAttr: 'id',        nameSel: '.session-name' },
+      { itemSel: '.ws-session-item[data-session-id]', idAttr: 'sessionId', nameSel: '.ws-session-name' },
+    ];
+    for (const { itemSel, idAttr, nameSel } of sidebarTargets) {
+      document.querySelectorAll(itemSel).forEach(item => {
+        const sid = item.dataset[idAttr];
+        if (!sid) return;
+        const n = counts[sid] || 0;
+        const nameEl = item.querySelector(nameSel);
+        if (!nameEl) return;
+        let icon = nameEl.querySelector('.session-schedule-clock');
+        if (n > 0) {
+          if (!icon) {
+            icon = document.createElement('span');
+            icon.className = 'session-schedule-clock';
+            icon.title = `${n} scheduled message${n === 1 ? '' : 's'}`;
+            icon.innerHTML = '<svg width="11" height="11"><use href="#icon-clock"/></svg>';
+            nameEl.prepend(icon);
+          } else {
+            icon.title = `${n} scheduled message${n === 1 ? '' : 's'}`;
+          }
+        } else if (icon) {
+          icon.remove();
+        }
+      });
+    }
+  }
+
   renderSessions() {
     const list = this.els.sessionList;
     const sessions = this.state.sessions.filter(s => this.state.showHidden || !this.state.hiddenSessions.has(s.id));
@@ -9277,6 +10119,9 @@ class CWMApp {
         </div>`;
     }).join('');
 
+
+    // Re-apply schedule indicators since renderSessions() rewrites the list
+    if (this._scheduleCounts) this.applyScheduleIndicators();
 
     // Async: patch in git branch badges
     const sessionItems = list.querySelectorAll('.session-item[data-id]');
@@ -9329,7 +10174,7 @@ class CWMApp {
     this.els.detailDir.textContent = session.workingDir || '--';
     this.els.detailTopic.textContent = session.topic || '--';
     // Build full command display with flags
-    let cmdDisplay = session.command || 'claude';
+    let cmdDisplay = session.command || 'claude'; // gsd:provider-literal-allowed (v1.1 frontend display fallback; refactor deferred to Phase 18)
     if (session.model) {
       const modelShort = session.model.includes('opus') ? 'opus' : session.model.includes('sonnet') ? 'sonnet' : session.model.includes('haiku') ? 'haiku' : session.model;
       cmdDisplay += ' --model ' + modelShort;
@@ -9618,6 +10463,384 @@ class CWMApp {
 
 
   /* ═══════════════════════════════════════════════════════════
+     PROVIDER TABS (Phase 18-02)
+     ─── Tab strip at the top of the sidebar that filters the
+     ─── visible workspace and project list by provider. Pure
+     ─── render-time filter; state.allSessions and state.projects
+     ─── remain unfiltered so the filter is reversible.
+     ═══════════════════════════════════════════════════════════ */
+
+  /**
+   * Fetch the provider registry from the server and populate the sidebar
+   * tab strip. Called once at app init (after auth succeeds) and again
+   * whenever the Settings Providers section toggles a provider on/off.
+   *
+   * On error, logs a warning and renders an "All" only fallback so the UI
+   * degrades gracefully when the server lags behind the client.
+   * @returns {Promise<void>}
+   */
+  async loadProviders() {
+    try {
+      const data = await this.api('GET', '/api/providers');
+      // GET /api/providers returns either a bare array or { providers: [...] }
+      // depending on phase; defensive normalisation here keeps the tab strip
+      // robust against shape drift.
+      this.state.providers = Array.isArray(data) ? data : (data.providers || []);
+    } catch (err) {
+      console.warn('[provider-tabs] loadProviders failed', err);
+      // Keep whatever providers we already had; never blank the strip on a
+      // transient fetch error.
+    }
+    this.renderProviderTabs();
+  }
+
+  /**
+   * Plan 19-02 (PTY-04, PTY-05): build the runtime per-provider spec map
+   * that terminal.js consults at pane mount time.
+   *
+   * Merges server-side metadata (id, displayName, cliBinary, accentToken)
+   * from GET /api/providers with the frontend-only runtime data
+   * (idleRegexes, shiftEnter) defined in provider-specs.js. The result is
+   * exposed as window.CWMProviderSpecs so the vanilla TerminalPane class
+   * can read it without an import dance.
+   *
+   * Defensive fallbacks (in priority order):
+   *   1. /api/providers reachable: build full map from server + locals.
+   *   2. Server unreachable: synthesize a Claude-only map from locals so
+   *      the existing Claude flow keeps working.
+   *   3. Local specs missing entirely: leave CWMProviderSpecs undefined;
+   *      terminal.js falls back to its baked-in Claude regex/keybindings.
+   *
+   * Called from _initializeApp BEFORE initTerminalGroups so restored panes
+   * have specs available when they mount.
+   *
+   * @returns {Promise<void>}
+   */
+  async fetchProviderSpecs() {
+    const locals = (typeof window !== 'undefined' && window.CWMProviderSpecLocals) || null;
+    if (!locals) {
+      // provider-specs.js failed to load; leave CWMProviderSpecs undefined
+      // so terminal.js uses its defensive baked-in defaults. Log once for
+      // visibility; do not block app init.
+      console.warn('[provider-specs] CWMProviderSpecLocals missing; using terminal.js defaults');
+      return;
+    }
+    try {
+      const data = await this.api('GET', '/api/providers');
+      const providers = Array.isArray(data) ? data : (data.providers || []);
+      const specs = {};
+      for (const p of providers) {
+        if (!p || !p.id) continue;
+        const local = locals[p.id] || {};
+        specs[p.id] = {
+          id: p.id,
+          displayName: p.displayName,
+          accentToken: p.accentToken,
+          cliBinary: p.cliBinary,
+          // Frontend runtime data carried over from provider-specs.js.
+          // Missing locals -> spec has no idleRegexes/shiftEnter; the
+          // helpers in terminal.js fall back to Claude-shaped defaults.
+          idleRegexes: local.idleRegexes,
+          shiftEnter: local.shiftEnter,
+        };
+      }
+      window.CWMProviderSpecs = specs;
+    } catch (err) {
+      // /api/providers unreachable (server stale, auth race). Synthesize a
+      // Claude-only map from the frontend locals so existing Claude flows
+      // keep working. Codex panes restored from layout in this state will
+      // gracefully default to Claude regex / shiftEnter, which is the same
+      // behavior we had before Plan 19-02.
+      console.warn('[provider-specs] /api/providers fetch failed; falling back to Claude-only locals', err);
+      const claudeLocal = locals.claude || {};
+      window.CWMProviderSpecs = {
+        // gsd:provider-literal-allowed (Phase 19 fallback when server is unreachable)
+        claude: {
+          id: 'claude', // gsd:provider-literal-allowed
+          displayName: 'Claude Code',
+          cliBinary: 'claude', // gsd:provider-literal-allowed
+          idleRegexes: claudeLocal.idleRegexes,
+          shiftEnter: claudeLocal.shiftEnter,
+        },
+      };
+    }
+  }
+
+  /**
+   * Render the tab strip into #sidebar-provider-tabs. Always emits an "All"
+   * tab as the first child; each enabled provider follows in registration
+   * order. The active tab carries the .active class; click handlers route
+   * through setActiveProviderTab so scroll preservation is centralised.
+   * @returns {void}
+   */
+  renderProviderTabs() {
+    const host = this.els.sidebarProviderTabs || document.getElementById('sidebar-provider-tabs');
+    if (!host) return;
+    const enabled = (this.state.providers || []).filter(p => p && p.enabled);
+    const active = this.state.activeProviderTab || 'all';
+
+    // Edge case: if active tab refers to a now-disabled provider, fall back
+    // to 'all' so the user is never stranded on an empty filter.
+    const enabledIds = new Set(enabled.map(p => p.id));
+    const resolvedActive = (active === 'all' || enabledIds.has(active)) ? active : 'all';
+    if (resolvedActive !== active) {
+      this.state.activeProviderTab = 'all';
+      try { localStorage.setItem('cwm_activeProviderTab', 'all'); } catch (_) {}
+    }
+
+    let html = `<button class="sidebar-tab${resolvedActive === 'all' ? ' active' : ''}" role="tab" data-provider="all" type="button">All<span class="sidebar-tab-badge">${this._countAllSessions()}</span></button>`;
+    for (const p of enabled) {
+      const isActive = resolvedActive === p.id;
+      const count = this._countSessionsByProvider(p.id);
+      html += `<button class="sidebar-tab${isActive ? ' active' : ''}" role="tab" data-provider="${this.escapeHtml(p.id)}" type="button">${this.escapeHtml(p.displayName || p.id)}<span class="sidebar-tab-badge">${count}</span></button>`;
+    }
+    host.innerHTML = html;
+
+    // Bind once per render; innerHTML replacement discarded the old listeners.
+    host.querySelectorAll('.sidebar-tab').forEach(btn => {
+      btn.addEventListener('click', () => this.setActiveProviderTab(btn.dataset.provider));
+    });
+  }
+
+  /**
+   * Switch the active provider tab. Captures scroll position of the current
+   * tab into _tabScrollPositions, mutates state, persists to localStorage,
+   * re-renders the sidebar, and restores the new tab's scroll position via
+   * requestAnimationFrame so the restore lands after layout settles.
+   *
+   * @param {string} id Provider id ('all' or any id from state.providers).
+   * @returns {void}
+   */
+  setActiveProviderTab(id) {
+    if (id == null) return;
+    // Lazy-init the per-tab scroll position cache. Shape:
+    //   { [tabId]: { ws: number, proj: number } }
+    if (!this._tabScrollPositions) this._tabScrollPositions = {};
+    const wsList = this.els.workspaceList;
+    const projList = this.els.projectsList;
+    const oldTab = this.state.activeProviderTab || 'all';
+
+    // Capture BEFORE the state mutation so the right slot gets the old scroll.
+    this._tabScrollPositions[oldTab] = {
+      ws: wsList ? wsList.scrollTop : 0,
+      proj: projList ? projList.scrollTop : 0,
+    };
+
+    this.state.activeProviderTab = id;
+    try { localStorage.setItem('cwm_activeProviderTab', id); } catch (_) {}
+
+    this.renderProviderTabs();
+    if (typeof this.renderWorkspaces === 'function') this.renderWorkspaces();
+    if (typeof this.renderProjects === 'function') this.renderProjects();
+
+    // Restore scroll AFTER the new render's layout settles. innerHTML
+    // assignment silently resets scrollTop to 0; rAF places the restore
+    // on the frame the new DOM is painted.
+    requestAnimationFrame(() => {
+      const saved = this._tabScrollPositions[id];
+      if (!saved) return;
+      if (wsList && typeof saved.ws === 'number') wsList.scrollTop = saved.ws;
+      if (projList && typeof saved.proj === 'number') projList.scrollTop = saved.proj;
+    });
+  }
+
+  /**
+   * Total session count across every provider. Reads state.allSessions
+   * (the canonical full list) with state.sessions as fallback. Returns 0
+   * when neither is populated yet (pre-load).
+   * @returns {number}
+   */
+  _countAllSessions() {
+    const all = this.state.allSessions || this.state.sessions || [];
+    return Array.isArray(all) ? all.length : 0;
+  }
+
+  /**
+   * Session count for a single provider id. Defaults sessions missing the
+   * provider field to the v1.1 back-compat default (Claude) per the rule
+   * documented in RESEARCH.md. The bare literal below carries the
+   * allowlist marker because it is a back-compat default, not a UI
+   * assumption.
+   * @param {string} id Provider id.
+   * @returns {number}
+   */
+  _countSessionsByProvider(id) {
+    const all = this.state.allSessions || this.state.sessions || [];
+    if (!Array.isArray(all)) return 0;
+    let n = 0;
+    for (const s of all) {
+      const p = s && (s.provider || 'claude'); /* gsd:provider-literal-allowed */
+      if (p === id) n++;
+    }
+    return n;
+  }
+
+  /**
+   * Patch the .sidebar-tab-badge text on existing tab buttons in-place.
+   * Mirrors _patchCostBadges (app.js:16742): SSE-driven updates must NOT
+   * trigger a full renderProviderTabs (which would rebind click handlers
+   * and lose focus/animations). Safe to call on every SSE session event.
+   * @returns {void}
+   */
+  _patchProviderTabBadges() {
+    const host = this.els.sidebarProviderTabs || document.getElementById('sidebar-provider-tabs');
+    if (!host) return;
+    const buttons = host.querySelectorAll('.sidebar-tab');
+    buttons.forEach(btn => {
+      const id = btn.dataset.provider;
+      const badge = btn.querySelector('.sidebar-tab-badge');
+      if (!badge) return;
+      const count = id === 'all' ? this._countAllSessions() : this._countSessionsByProvider(id);
+      const text = String(count);
+      if (badge.textContent !== text) badge.textContent = text;
+    });
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     PHASE 18-03: SETTINGS PROVIDERS SECTION
+     ─── One tile per provider in the Settings overlay, with
+     ─── toggle, availability indicator, and install hint.
+     ─── Toggling OFF with running PTYs surfaces a confirmation
+     ─── modal; running PTYs are NEVER killed by a toggle.
+     ═══════════════════════════════════════════════════════════ */
+
+  /**
+   * Look up the provider id for a session. Defaults to the v1.1 back-compat
+   * default for sessions missing the field.
+   * @param {string} sessionId Session id to look up.
+   * @returns {string} Provider id. gsd:provider-literal-allowed
+   */
+  _sessionProviderId(sessionId) {
+    const all = this.state.allSessions || this.state.sessions || [];
+    const sess = Array.isArray(all) ? all.find(s => s && s.id === sessionId) : null;
+    return (sess && sess.provider) || 'claude'; /* gsd:provider-literal-allowed (Phase 18 helper default) */
+  }
+
+  /**
+   * Return the install hint text for a provider id.
+   * @param {string} providerId Provider id from state.providers.
+   * @returns {string} Install hint string.
+   */
+  _installHintFor(providerId) {
+    const hints = {
+      claude: 'Install: npm install -g @anthropic-ai/claude-code', // gsd:provider-literal-allowed
+      codex: 'Install: npm install -g @openai/codex', // gsd:provider-literal-allowed
+    };
+    return hints[providerId] || 'See provider documentation for installation instructions';
+  }
+
+  /**
+   * Render the Settings -> Providers section HTML.
+   * @param {string} filter Lowercased filter from the Settings search input.
+   * @returns {Promise<string>} HTML string for the Providers category block.
+   */
+  async _renderProvidersSection(filter) {
+    const lower = (filter || '').toLowerCase();
+    if (lower) {
+      const keywords = ['provider', 'providers', 'codex', 'claude', 'chatgpt', 'enable', 'enabled', 'cli']; // gsd:provider-literal-allowed
+      if (!keywords.some(k => k.includes(lower) || lower.includes(k))) {
+        return '';
+      }
+    }
+    let providers = this.state.providers;
+    if (!Array.isArray(providers) || providers.length === 0) {
+      try {
+        await this.loadProviders();
+        providers = this.state.providers || [];
+      } catch (_) {
+        providers = [];
+      }
+    }
+    if (!providers || providers.length === 0) return '';
+
+    let html = `<div class="settings-category" data-section="providers">`;
+    html += `<div class="settings-category-label">Providers</div>`;
+    for (const p of providers) {
+      const id = p && p.id;
+      if (!id) continue;
+      const displayName = p.displayName || id;
+      const enabled = !!p.enabled;
+      const available = !!p.available;
+      let statusText;
+      if (enabled && available) statusText = 'Enabled &middot; CLI on PATH';
+      else if (!enabled && available) statusText = 'Disabled &middot; CLI on PATH';
+      else if (!enabled && !available) statusText = 'CLI not found in PATH';
+      else statusText = 'Enabled but CLI not found in PATH';
+      const installHint = available
+        ? ''
+        : `<div class="settings-providers-install-hint">${this.escapeHtml(this._installHintFor(id))}</div>`;
+      html += `
+        <div class="settings-providers-tile" data-provider="${this.escapeHtml(id)}">
+          <div class="settings-providers-swatch" aria-hidden="true"></div>
+          <div class="settings-providers-info">
+            <div class="settings-providers-name">${this.escapeHtml(displayName)}</div>
+            <div class="settings-providers-status" data-available="${available}">${statusText}</div>
+            ${installHint}
+          </div>
+          <label class="settings-toggle" title="Toggle ${this.escapeHtml(displayName)}">
+            <input type="checkbox" data-provider-toggle="${this.escapeHtml(id)}" ${enabled ? 'checked' : ''} />
+            <span class="settings-toggle-track"></span>
+            <span class="settings-toggle-thumb"></span>
+          </label>
+        </div>`;
+    }
+    html += `</div>`;
+    return html;
+  }
+
+  /**
+   * Handle a change event on a provider toggle checkbox.
+   * @param {Event} event The change event from the toggle checkbox.
+   * @returns {Promise<void>}
+   */
+  async _handleProviderToggleChange(event) {
+    const target = event.target;
+    if (!target || !target.dataset || !target.dataset.providerToggle) return;
+    const id = target.dataset.providerToggle;
+    const desired = !!target.checked;
+    const provider = (this.state.providers || []).find(p => p && p.id === id);
+    const displayName = (provider && provider.displayName) || id;
+    const prior = provider ? !!provider.enabled : !desired;
+    if (provider && provider.enabled === desired) return;
+    const revert = () => { target.checked = prior; };
+    if (!desired) {
+      const running = (this.terminalPanes || []).filter(
+        tp => tp && tp.sessionId && this._sessionProviderId(tp.sessionId) === id
+      ).length;
+      if (running > 0) {
+        const plural = running !== 1 ? 's' : '';
+        const confirmed = await this.showConfirmModal({
+          title: `Disable ${displayName}?`,
+          message: `${running} ${this.escapeHtml(displayName)} session${plural} ${running !== 1 ? 'are' : 'is'} running. They will continue but cannot be restarted while ${this.escapeHtml(displayName)} is disabled.`,
+          confirmText: 'Disable',
+          confirmClass: 'btn-danger',
+        });
+        if (!confirmed) { revert(); return; }
+      }
+    }
+    try {
+      const updated = await this.api('PUT', `/api/providers/${encodeURIComponent(id)}/enabled`, { enabled: desired });
+      if (updated && typeof updated === 'object' && updated.id) {
+        const idx = (this.state.providers || []).findIndex(p => p && p.id === updated.id);
+        if (idx >= 0) this.state.providers[idx] = updated;
+        else this.state.providers.push(updated);
+      } else {
+        await this.loadProviders();
+      }
+      if (typeof this.renderProviderTabs === 'function') this.renderProviderTabs();
+      if (typeof this.renderWorkspaces === 'function') this.renderWorkspaces();
+      if (typeof this.renderProjects === 'function') this.renderProjects();
+      const filterVal = (this.els && this.els.settingsSearchInput) ? this.els.settingsSearchInput.value : '';
+      this.renderSettingsBody(filterVal);
+      this.showToast(`${displayName} ${desired ? 'enabled' : 'disabled'}`, 'success');
+    } catch (err) {
+      revert();
+      this.showToast(`Failed to toggle ${displayName}: ${err && err.message ? err.message : 'unknown error'}`, 'error');
+    }
+  }
+
+
+  /* ═══════════════════════════════════════════════════════════
      PROJECTS PANEL
      ═══════════════════════════════════════════════════════════ */
 
@@ -9642,15 +10865,68 @@ class CWMApp {
         }
       }
 
+      // Phase 18-04: native v1.2 shape (Phase 15 back-compat shim retired).
+      // /api/discover returns { projects: { claude: [...], codex: [...] } }.
       const url = forceRefresh ? '/api/discover?refresh=true' : '/api/discover';
       const data = await this.api('GET', url);
-      this.state.projects = data.projects || [];
-      // Cache for 30s
+      const byProvider = (data && typeof data.projects === 'object' && !Array.isArray(data.projects))
+        ? data.projects
+        : {};
+      this.state.projectsByProvider = byProvider;
+      this.state.projects = this._mergeProjectsByProvider(byProvider);
+      // Plan 22-01: hydrate ad-hoc provider-settings cache from the
+      // discover response so the Codex bottom status strip can render
+      // saved settings for upstream sessions that have no Myrlin store
+      // record. Shape: { codex: { <uuid>: {...} }, ... }.
+      this.state.adHocProviderSettings = (data && data.adHocProviderSettings && typeof data.adHocProviderSettings === 'object')
+        ? data.adHocProviderSettings
+        : {};
       sessionStorage.setItem('cwm_projects', JSON.stringify({ ts: Date.now(), data: this.state.projects }));
       this.renderProjects();
+      // Refresh any open Codex strips with the newly hydrated cache.
+      if (typeof this._renderCodexStatusStrip === 'function' && Array.isArray(this.terminalPanes)) {
+        this.terminalPanes.forEach((tp, idx) => { if (tp) this._renderCodexStatusStrip(idx); });
+      }
     } catch {
       // Non-critical - projects panel just stays empty
     }
+  }
+
+  /**
+   * Flatten the per-provider /api/discover response object into a single
+   * array sorted by lastActive (newest first). Tolerates the legacy array
+   * shape and an empty/missing object. Used by every callsite that retired
+   * the Phase 15 back-compat shim in Phase 18-04.
+   *
+   * @param {Object|Array} projectsByProvider Either the v1.2 object map of
+   *   {providerId: ProjectObject[]} OR (defensively) the v1.1 flat array
+   *   from a stale cache or unexpected server response.
+   * @returns {Array} Flat merged array of project objects.
+   */
+  _mergeProjectsByProvider(projectsByProvider) {
+    if (Array.isArray(projectsByProvider)) {
+      return projectsByProvider.slice();
+    }
+    if (!projectsByProvider || typeof projectsByProvider !== 'object') return [];
+    const merged = [];
+    // Defense in depth: stamp each project with its provider id from the
+    // outer object key if the server bucket did not carry one. The server
+    // now sets bucket.provider in groupProviderSessionsForUI, but this loop
+    // also handles older server responses and any future provider whose
+    // route skips the helper.
+    for (const [providerId, arr] of Object.entries(projectsByProvider)) {
+      if (Array.isArray(arr)) {
+        for (const p of arr) {
+          merged.push(p && p.provider ? p : { ...p, provider: providerId });
+        }
+      }
+    }
+    merged.sort((a, b) => {
+      const ta = (a && (a.lastActive || a.modified)) ? new Date(a.lastActive || a.modified).getTime() : 0;
+      const tb = (b && (b.lastActive || b.modified)) ? new Date(b.lastActive || b.modified).getTime() : 0;
+      return tb - ta;
+    });
+    return merged;
   }
 
   renderProjects() {
@@ -9661,6 +10937,14 @@ class CWMApp {
     if (projects.length === 0) {
       list.innerHTML = '<div style="padding: 12px; text-align: center; font-size: 12px; color: var(--overlay0);">No projects found</div>';
       return;
+    }
+
+    // Phase 18-02: render-time provider filter. Projects from pre-v1.2
+    // servers lack p.provider; the v1.1 default is the Claude provider id
+    // (a back-compat value, not a UI assumption), so the marker stays.
+    const activeTab = this.state.activeProviderTab || 'all';
+    if (activeTab !== 'all') {
+      projects = projects.filter(p => (p && (p.provider || 'claude')) === activeTab); /* gsd:provider-literal-allowed */
     }
 
     // Filter out hidden projects (unless showHidden is on)
@@ -9678,9 +10962,9 @@ class CWMApp {
         const path = p.realPath || '';
         // Match against project name, encoded name, or path
         if (name.toLowerCase().includes(query) || encoded.toLowerCase().includes(query) || path.toLowerCase().includes(query)) return true;
-        // Match against any session ID/name within this project
+        // Match against any session ID, title, or Claude custom-title within this project
         const allSessions = p.sessions || [];
-        return allSessions.some(s => (s.name || '').toLowerCase().includes(query));
+        return allSessions.some(s => (s.claudeSessionId || '').toLowerCase().includes(query) || (s.title || '').toLowerCase().includes(query));
       });
     }
 
@@ -9699,7 +10983,7 @@ class CWMApp {
       const sizeStr = p.totalSize ? this.formatSize(p.totalSize) : '';
       const allSessions = p.sessions || [];
       // Filter out hidden project sessions (unless showHidden is on)
-      let sessions = allSessions.filter(s => this.state.showHidden || !this.state.hiddenProjectSessions.has(s.name));
+      let sessions = allSessions.filter(s => this.state.showHidden || !this.state.hiddenProjectSessions.has(s.claudeSessionId));
 
       // When search is active, also filter individual sessions by query
       if (query) {
@@ -9710,32 +10994,42 @@ class CWMApp {
         // If the project itself doesn't match, only show sessions that match
         if (!projectMatches) {
           sessions = sessions.filter(s => {
-            const sName = (s.name || '').toLowerCase();
-            const sTitle = (this.getProjectSessionTitle(s.name) || '').toLowerCase();
-            return sName.includes(query) || sTitle.includes(query);
+            const sName = (s.claudeSessionId || '').toLowerCase();
+            const sClaudeTitle = (s.title || '').toLowerCase();
+            const sTitle = (this.getProjectSessionTitle(s.claudeSessionId) || '').toLowerCase();
+            return sName.includes(query) || sClaudeTitle.includes(query) || sTitle.includes(query);
           });
         }
       }
 
+      // Phase 18 data-provider default for projects from pre-v1.2 servers lacking the field.
+      const projProvider = this.escapeHtml(p.provider || 'claude'); /* gsd:provider-literal-allowed */
+
       // Build session sub-items
       const sessionItems = sessions.map(s => {
-        const sessName = s.name || 'unnamed';
+        const sessName = s.claudeSessionId || 'unnamed';
+        const claudeTitle = s.title || null;
+        if (claudeTitle && !this.getProjectSessionTitle(sessName)) {
+          const titles = JSON.parse(localStorage.getItem('cwm_projectSessionTitles') || '{}');
+          titles[sessName] = claudeTitle;
+          localStorage.setItem('cwm_projectSessionTitles', JSON.stringify(titles));
+        }
         const storedTitle = this.getProjectSessionTitle(sessName);
-        const displayName = storedTitle || (sessName.length > 24 ? sessName.substring(0, 24) + '...' : sessName);
+        const displayName = storedTitle || claudeTitle || (sessName.length > 24 ? sessName.substring(0, 24) + '...' : sessName);
         const sessSize = s.size ? this.formatSize(s.size) : '';
         const sessTime = s.modified ? this.relativeTime(s.modified) : '';
-        // Tooltip: show title + session ID so user sees both on hover
-        const tooltip = storedTitle
-          ? `${storedTitle}\n\nSession: ${sessName}`
+        const effectiveTitle = storedTitle || claudeTitle;
+        const tooltip = effectiveTitle
+          ? `${effectiveTitle}\n\nSession: ${sessName}`
           : sessName;
-        return `<div class="project-session-item" draggable="true" data-session-name="${this.escapeHtml(sessName)}" data-project-path="${this.escapeHtml(p.realPath || '')}" data-project-encoded="${this.escapeHtml(encoded)}" title="${this.escapeHtml(tooltip)}">
+        return `<div class="project-session-item" draggable="true" data-session-name="${this.escapeHtml(sessName)}" data-project-path="${this.escapeHtml(p.realPath || '')}" data-project-encoded="${this.escapeHtml(encoded)}" data-provider="${projProvider}" title="${this.escapeHtml(tooltip)}">
           <span class="project-session-name">${this.escapeHtml(displayName)}</span>
           ${sessSize ? `<span class="project-session-size">${sessSize}</span>` : ''}
           ${sessTime ? `<span class="project-session-time">${sessTime}</span>` : ''}
         </div>`;
       }).join('');
 
-      return `<div class="project-accordion${missingClass}${hiddenClass}" data-encoded="${this.escapeHtml(encoded)}" data-path="${this.escapeHtml(p.realPath || '')}">
+      return `<div class="project-accordion${missingClass}${hiddenClass}" data-encoded="${this.escapeHtml(encoded)}" data-path="${this.escapeHtml(p.realPath || '')}" data-provider="${projProvider}">
         <div class="project-accordion-header" draggable="${p.dirExists ? 'true' : 'false'}">
           <span class="project-accordion-chevron">&#9654;</span>
           <span class="project-name" title="${this.escapeHtml(p.realPath || '')}">${this.escapeHtml(name)}</span>
@@ -9967,19 +11261,25 @@ class CWMApp {
     this.setViewMode('terminal');
 
     if (type === 'session') {
-      // Resume existing session
+      // Resume existing session.
+      // Plan 19-02: AI find-session cards currently only surface Claude
+      // sessions (multi-provider find is deferred to v1.3). Resolve cliBinary
+      // through the helper anyway so the back-compat default lives in one
+      // place and a future find-session payload that includes a provider id
+      // lights up without further frontend edits.
       this.openTerminalInPane(emptySlot, id, id, {
         cwd: cardPath,
         resumeSessionId: id,
-        command: 'claude',
+        command: this.getProviderCliBinary(null),
       });
       this.showToast('Opening session in terminal', 'info');
     } else {
-      // Workspace or discovered project: open a new session in the project directory
+      // Workspace or discovered project: open a new session in the project directory.
+      // Plan 19-02: same v1.1 back-compat default routed through the helper.
       const name = card.querySelector('.ai-find-card-name')?.textContent || 'new-session';
       this.openTerminalInPane(emptySlot, null, name, {
         cwd: cardPath,
-        command: 'claude',
+        command: this.getProviderCliBinary(null),
       });
       this.showToast(`Opening ${name} in terminal`, 'info');
     }
@@ -10055,9 +11355,11 @@ class CWMApp {
           pane.classList.remove('drag-over');
           console.log('[DnD] Drop on pane', slotIdx, 'types:', Array.from(e.dataTransfer.types));
 
-          // Terminal pane swap/reposition - drag a pane header onto another pane
+          // Terminal pane swap/reposition - drag a pane header onto another pane.
+          // Use truthy check: native DataTransfer.getData returns '' for missing
+          // keys, but the touch polyfill returns undefined — both must skip.
           const swapSource = e.dataTransfer.getData('cwm/terminal-swap');
-          if (swapSource !== '') {
+          if (swapSource) {
             const srcSlot = parseInt(swapSource, 10);
             if (srcSlot !== slotIdx) {
               this.swapTerminalPanes(srcSlot, slotIdx);
@@ -10097,13 +11399,21 @@ class CWMApp {
               const ps = JSON.parse(projSessJson);
               const claudeSessionId = ps.sessionName; // This IS the Claude session UUID
               const displayName = ps.displayName || this.getProjectSessionTitle(claudeSessionId) || claudeSessionId;
-              console.log('[DnD] Project-session drop - resumeSessionId:', claudeSessionId, 'cwd:', ps.projectPath);
+              // Phase 18-04 (UI-10): forward provider from drag payload so
+              // the new pane carries the correct identity.
+              const psProvider = ps.provider || 'claude'; // gsd:provider-literal-allowed (Phase 18 drag-drop default; v1.1-shaped data lacks provider)
+              console.log('[DnD] Project-session drop - resumeSessionId:', claudeSessionId, 'cwd:', ps.projectPath, 'provider:', psProvider);
               // Open terminal directly - use the Claude session UUID as the PTY session ID
               // so the PTY manager can reuse it on subsequent drops
+              // Plan 19-02: resolve cliBinary from the dragged session's
+              // provider so a dropped Codex session spawns `codex resume`
+              // instead of `claude --resume`. Phase 18-04 already plumbed
+              // psProvider through; this commit closes the loop on `command`.
               this.openTerminalInPane(slotIdx, claudeSessionId, displayName, {
                 cwd: ps.projectPath,
                 resumeSessionId: claudeSessionId,
-                command: 'claude',
+                command: this.getProviderCliBinary(psProvider),
+                provider: psProvider,
               });
               this.showToast('Opening session - drag to a project to save it', 'info');
             } catch (err) {
@@ -10119,9 +11429,14 @@ class CWMApp {
             try {
               const project = JSON.parse(projectJson);
               const tempId = 'pty-project-' + Date.now();
+              // Phase 18-04 (UI-10): forward provider from drag payload.
+              const projProvider = project.provider || 'claude'; // gsd:provider-literal-allowed (Phase 18 drag-drop default; v1.1-shaped data lacks provider)
+              // Plan 19-02: resolve cliBinary from the dragged project's
+              // provider so a Codex-tagged project drop spawns `codex`.
               this.openTerminalInPane(slotIdx, tempId, project.name, {
                 cwd: project.path,
-                command: 'claude',
+                command: this.getProviderCliBinary(projProvider),
+                provider: projProvider,
               });
               this.showToast('Opening project - drag to a project to save it', 'info');
             } catch (err) {
@@ -10147,11 +11462,15 @@ class CWMApp {
             try {
               const ws = this.state.workspaces.find(w => w.id === workspaceId);
               const wsName = ws ? ws.name : 'Project';
+              // Plan 19-02: workspace drops do not yet carry a provider tag
+              // on the workspace itself (workspaces are provider-agnostic
+              // containers); use the back-compat default through the helper
+              // so the literal lives in one place.
               const data = await this.api('POST', '/api/sessions', {
                 name: `${wsName} terminal`,
                 workspaceId: workspaceId,
                 topic: '',
-                command: 'claude',
+                command: this.getProviderCliBinary(null),
               });
               await this.loadSessions();
               await this.loadStats();
@@ -10212,6 +11531,35 @@ class CWMApp {
           });
         }
 
+        // Pinned notes (bookmark) button — shows modal of all pinned notes for this pane's session
+        const pinDocBtn = pane.querySelector('.terminal-pane-pinnedoc');
+        if (pinDocBtn) {
+          pinDocBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._showPinnedNotesModal(slotIdx);
+          });
+        }
+
+        // Schedule clock button — opens the schedule popover for this pane's session
+        const scheduleBtn = pane.querySelector('.terminal-pane-schedule');
+        if (scheduleBtn) {
+          scheduleBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const tp = this.terminalPanes[slotIdx];
+            if (!tp || !tp.sessionId) return;
+            if (window.SchedulePopover) window.SchedulePopover.toggle(scheduleBtn, tp.sessionId);
+          });
+        }
+
+        // Pane view back button — restores terminal after a non-terminal view (E003)
+        const backBtn = pane.querySelector('.pane-view-back');
+        if (backBtn) {
+          backBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (this.restoreTerminalInPane) this.restoreTerminalInPane(slotIdx);
+          });
+        }
+
         // Drag-to-reposition: make pane header draggable to swap panes
         const header = pane.querySelector('.terminal-pane-header');
         if (header) {
@@ -10250,7 +11598,7 @@ class CWMApp {
         // Right-click context menu on terminal pane
         pane.addEventListener('contextmenu', (e) => {
           const tp = this.terminalPanes[slotIdx];
-          if (!tp) return; // empty pane - let default menu show
+          if (!tp) { e.preventDefault(); e.stopPropagation(); this._showEmptyPaneContextMenu(slotIdx, e.clientX, e.clientY); return; }
           e.preventDefault();
           e.stopPropagation();
           this.showTerminalContextMenu(slotIdx, e.clientX, e.clientY);
@@ -10330,14 +11678,57 @@ class CWMApp {
     // Ensure pane is visible before mounting terminal
     paneEl.hidden = false;
 
+    // Tag the pane with its provider so CSS selectors (terminal-pane[data-provider="..."])
+    // can render the per-provider accent. Resolution order (Plan 19-01 PTY-07):
+    //   1. spawnOpts.provider (explicit caller signal; layout restore + drag-drop)
+    //   2. allSessions / live sessions lookup (best-effort by id)
+    //   3. default (v1.1 back-compat for sessions lacking the field)
+    // The explicit caller signal wins so a restored Codex pane stays tagged
+    // even when discovery is empty at restore time (e.g., Codex toggled off
+    // between save and restore). Without this, the layout would drift back
+    // to the default tag and the next attach would visually mis-render.
+    const _sessForProvider = (this.state.allSessions || [])
+      .concat(Object.values(this.state.sessions || {}))
+      .find(_s => _s && _s.id === sessionId);
+    const _explicitProvider = spawnOpts && spawnOpts.provider;
+    paneEl.dataset.provider = _explicitProvider
+      || (_sessForProvider && _sessForProvider.provider)
+      || 'claude'; /* gsd:provider-literal-allowed (Phase 18 default) */
+
     // Update pane state
     paneEl.classList.remove('terminal-pane-empty');
     const titleEl = paneEl.querySelector('.terminal-pane-title');
     if (titleEl) titleEl.textContent = sessionName || sessionId;
+    // Plan 22-02: light up the provider pill in the pane header so the
+    // provider is identifiable at a glance. Pill text mirrors the
+    // registered provider's displayName when available; otherwise the
+    // raw provider id is shown title-cased. Dot color is driven by CSS
+    // selector on data-provider, no inline color needed.
+    const pillEl = paneEl.querySelector('.pane-provider-pill');
+    if (pillEl) {
+      const pid = paneEl.dataset.provider;
+      pillEl.dataset.provider = pid;
+      const reg = this._getProviderById ? this._getProviderById(pid) : null;
+      const labelFromRegistry = reg && reg.displayName;
+      pillEl.textContent = labelFromRegistry || (pid ? pid.charAt(0).toUpperCase() + pid.slice(1) : '');
+      pillEl.hidden = !pid;
+    }
+    // Plan 22-01: render the Codex bottom status strip on Codex panes.
+    // No-op on Claude panes. Idempotent — re-render on subsequent attach.
+    if (typeof this._renderCodexStatusStrip === 'function') {
+      this._renderCodexStatusStrip(slotIdx);
+    }
     const closeBtn = paneEl.querySelector('.terminal-pane-close');
     if (closeBtn) closeBtn.hidden = false;
     const uploadBtn2 = paneEl.querySelector('.terminal-pane-upload');
     if (uploadBtn2) uploadBtn2.hidden = false;
+    const scheduleBtn2 = paneEl.querySelector('.terminal-pane-schedule');
+    if (scheduleBtn2) {
+      scheduleBtn2.hidden = false;
+      // The 10 s schedule poller drives the badge; kick off an immediate
+      // refresh so a freshly-attached pane reflects current state right away.
+      if (this.refreshScheduleIndicators) this.refreshScheduleIndicators();
+    }
     // Show mic button if SpeechRecognition is supported
     const micBtn2 = paneEl.querySelector('.terminal-pane-mic');
     if (micBtn2 && this._speechRecognitionAvailable) micBtn2.hidden = false;
@@ -10364,11 +11755,21 @@ class CWMApp {
       this.terminalPanes[idx] = null;
       const deadPane = document.getElementById(`term-pane-${idx}`);
       if (deadPane) {
+        // Close the schedule popover if it was anchored to this pane.
+        if (window.SchedulePopover && window.SchedulePopover.anchor && deadPane.contains(window.SchedulePopover.anchor)) {
+          window.SchedulePopover.close();
+        }
         deadPane.classList.add('terminal-pane-empty');
+        deadPane.removeAttribute('data-provider');
         const header = deadPane.querySelector('.terminal-pane-title');
         if (header) header.textContent = 'Drop a session here';
         const closeBtn2 = deadPane.querySelector('.terminal-pane-close');
         if (closeBtn2) closeBtn2.hidden = true;
+        const scheduleBtn3 = deadPane.querySelector('.terminal-pane-schedule');
+        if (scheduleBtn3) scheduleBtn3.hidden = true;
+        // Plan 22-02: hide the provider pill when the pane goes empty.
+        const pillElDead = deadPane.querySelector('.pane-provider-pill');
+        if (pillElDead) { pillElDead.hidden = true; pillElDead.textContent = ''; pillElDead.removeAttribute('data-provider'); }
       }
       this.updateTerminalGridLayout();
     };
@@ -10396,10 +11797,134 @@ class CWMApp {
       this.switchTerminalTab(slotIdx);
     }
 
-    // Re-render sidebar to show pane color pips
-    if (this.state.settings.paneColorHighlights) {
-      this.renderWorkspaces();
+    // Refresh pinned-notes badge for this pane now that a session is loaded
+    this._refreshPanePin(slotIdx);
+
+    // Route through the centralised chokepoint so the sidebar indicator and
+    // server-persisted layout reflect the new pane.
+    this.saveTerminalLayout();
+  }
+
+  /**
+   * Replace the terminal in a pane with a structured view (tasks, doc, etc.).
+   * The terminal is hidden but not disposed; restoreTerminalInPane() brings it back.
+   * @param {number} slotIdx - The pane slot index
+   * @param {string} viewType - One of: 'tasks-git', 'tasks-td', 'tasks-worktree', 'tasks-files', 'doc'
+   * @param {Object} [viewData={}] - Optional view-specific data (e.g. { docId } for doc views)
+   */
+  async openViewInPane(slotIdx, viewType, viewData = {}) {
+    const paneEl = document.getElementById(`term-pane-${slotIdx}`);
+    if (!paneEl) return;
+    const termContainer = document.getElementById(`term-container-${slotIdx}`);
+    const viewContainer = document.getElementById(`pane-view-${slotIdx}`);
+    if (!termContainer || !viewContainer) return;
+
+    termContainer.hidden = true;
+    viewContainer.hidden = false;
+    viewContainer.replaceChildren();
+
+    const labels = {
+      'tasks-git': 'Git',
+      'tasks-td': 'Tasks',
+      'tasks-worktree': 'Worktree',
+      'tasks-files': 'Files',
+      'doc': 'Doc'
+    };
+    const badge = paneEl.querySelector('.pane-view-badge');
+    const backBtn = paneEl.querySelector('.pane-view-back');
+    if (badge) { badge.textContent = labels[viewType] || viewType; badge.hidden = false; }
+    if (backBtn) backBtn.hidden = false;
+
+    paneEl.dataset.viewType = viewType;
+    paneEl.dataset.viewData = JSON.stringify(viewData);
+
+    await this._renderPaneView(slotIdx, viewType, viewData, viewContainer);
+    this.saveTerminalLayout();
+  }
+
+  /**
+   * Restore a pane from a structured view back to its terminal.
+   * Clears the view container, stops any refresh timers, and refits the terminal.
+   * @param {number} slotIdx - The pane slot index
+   */
+  restoreTerminalInPane(slotIdx) {
+    const paneEl = document.getElementById(`term-pane-${slotIdx}`);
+    if (!paneEl) return;
+    const termContainer = document.getElementById(`term-container-${slotIdx}`);
+    const viewContainer = document.getElementById(`pane-view-${slotIdx}`);
+
+    if (viewContainer) { viewContainer.hidden = true; viewContainer.replaceChildren(); }
+    if (termContainer) termContainer.hidden = false;
+
+    const badge = paneEl.querySelector('.pane-view-badge');
+    const backBtn = paneEl.querySelector('.pane-view-back');
+    if (badge) badge.hidden = true;
+    if (backBtn) backBtn.hidden = true;
+
+    delete paneEl.dataset.viewType;
+    delete paneEl.dataset.viewData;
+
+    if (this._paneRefreshTimers[slotIdx]) {
+      clearInterval(this._paneRefreshTimers[slotIdx]);
+      delete this._paneRefreshTimers[slotIdx];
     }
+
+    const tp = this.terminalPanes[slotIdx];
+    if (tp && tp.safeFit) tp.safeFit();
+    this.saveTerminalLayout();
+  }
+
+  /**
+   * Render the appropriate view into the pane view container.
+   * Clears any existing refresh timer for this slot before rendering.
+   * Git panels auto-refresh every 10 seconds.
+   * @param {number} slotIdx - The pane slot index (used for refresh timer key)
+   * @param {string} viewType - The view type identifier
+   * @param {Object} viewData - View-specific data
+   * @param {HTMLElement} container - The container element to render into
+   */
+  async _renderPaneView(slotIdx, viewType, viewData, container) {
+    if (this._paneRefreshTimers[slotIdx]) {
+      clearInterval(this._paneRefreshTimers[slotIdx]);
+      delete this._paneRefreshTimers[slotIdx];
+    }
+    switch (viewType) {
+      case 'tasks-git':
+        await this.renderTasksGitPanel(container);
+        this._paneRefreshTimers[slotIdx] = setInterval(() => this.renderTasksGitPanel(container), 10000);
+        break;
+      case 'tasks-td':
+        await this.renderTasksTdPanel(container);
+        break;
+      case 'tasks-worktree':
+        await this.renderTasksView(container);
+        break;
+      case 'tasks-files':
+        await this.renderTasksFilesPanel(container);
+        break;
+      case 'doc':
+        await this._renderDocInPane(container, viewData);
+        break;
+    }
+  }
+
+  /**
+   * Render a workspace docs textarea into the given pane container.
+   * Saves content on blur via the workspace docs API.
+   * @param {HTMLElement} container - The container element to render into
+   * @param {Object} viewData - Optional view data (currently unused for doc type)
+   */
+  async _renderDocInPane(container, viewData) {
+    const ws = this.state.activeWorkspace;
+    if (!ws) return;
+    const docs = await this.api('GET', `/api/workspaces/${ws.id}/docs`);
+    const textarea = document.createElement('textarea');
+    textarea.style.cssText = 'width:100%;height:100%;resize:none;background:var(--base);color:var(--text);border:none;padding:12px;font-family:var(--mono);flex:1;min-height:0;';
+    textarea.value = docs.raw || '';
+    textarea.addEventListener('blur', async () => {
+      await this.api('POST', `/api/workspaces/${ws.id}/docs`, { content: textarea.value });
+    });
+    container.appendChild(textarea);
   }
 
   /**
@@ -10440,6 +11965,360 @@ class CWMApp {
     el.innerHTML = `<span class="activity-dot ${dotClass}"></span>${label}${detail}`;
   }
 
+  /**
+   * Show a modal listing all pinned notes for the session currently open in the given pane slot.
+   * Fetches notes from the backend and displays them with timestamps.
+   * If there are no pinned notes, shows an info toast instead.
+   * @param {number} slotIdx - The terminal pane slot index
+   */
+  async _showPinnedNotesModal(slotIdx) {
+    const tp = this.terminalPanes[slotIdx];
+    if (!tp || !tp.sessionId) return;
+    const ws = this.state.activeWorkspace;
+    if (!ws) return;
+    const data = await this.api('GET', `/api/workspaces/${ws.id}/pinned-notes/${tp.sessionId}`);
+    const notes = data.notes || [];
+    if (notes.length === 0) {
+      this.showToast('No pinned notes for this session', 'info');
+      return;
+    }
+    const body = notes.map(n => `[${n.timestamp}]\n${n.text}`).join('\n\n---\n\n');
+    await this.showPromptModal({
+      title: 'Pinned Notes',
+      fields: [{ key: 'body', type: 'textarea', value: body }],
+      confirmText: 'Close',
+    });
+  }
+
+  /**
+   * Context menu shown when right-clicking an empty (no terminal) pane slot.
+   * Offers quick access to all pane view types.
+   */
+  _showEmptyPaneContextMenu(slotIdx, x, y) {
+    const items = [
+      { label: 'Worktree Tasks', action: () => this.openViewInPane(slotIdx, 'tasks-worktree') },
+      { label: 'td Issues', action: () => this.openViewInPane(slotIdx, 'tasks-td') },
+      { label: 'Git Status', action: () => this.openViewInPane(slotIdx, 'tasks-git') },
+      { label: 'Files', action: () => this.openViewInPane(slotIdx, 'tasks-files') },
+      { type: 'sep' },
+      { label: 'Workspace Doc', action: () => this.openViewInPane(slotIdx, 'doc') },
+    ];
+    this._renderContextItems('Open View', items, x, y);
+  }
+
+  /**
+   * Build the "Codex settings" submenu (Plan 21-01).
+   *
+   * Pure factory: returns an array of menu items suitable for the existing
+   * _renderContextItems renderer (label/submenu/check/hint/action/danger
+   * shape). Reads the session's current providerSettings from
+   * this.state.allSessions (or this.state.sessions) and uses the values to
+   * mark the active option with a check in each submenu.
+   *
+   * Each leaf action PUTs the new bundle to the server and shows a toast
+   * hinting the user to restart the pane for the change to take effect
+   * (pty-manager only reads providerSettings on spawn). The bypass toggle
+   * routes through showConfirmModal first because it weakens the sandbox.
+   *
+   * Dispatched from showTerminalContextMenu when the pane's
+   * dataset.provider matches the Codex provider id. Pane menus for other
+   * providers skip this branch so a Claude pane never shows a Codex submenu.
+   *
+   * @param {number} slotIdx - Terminal pane slot index.
+   * @param {Object} tp - The TerminalPane instance for this slot.
+   * @returns {Array<Object>} Menu items to splice into the pane context menu.
+   */
+  _buildCodexPaneMenu(slotIdx, tp) { // gsd:provider-literal-allowed (Codex pane menu factory)
+    const sessionId = tp.sessionId;
+    // Look up the session record to read providerSettings.codex. Defensive
+    // because some panes (Codex Desktop project sessions) may not exist in
+    // the live sessions list yet; in that case we render with empty
+    // settings and let the user dial them in.
+    const allSessions = [
+      ...(this.state.sessions || []),
+      ...(this.state.allSessions || []),
+    ];
+    const sess = allSessions.find(s => s && s.id === sessionId) || {};
+    const codexSettings = (sess.providerSettings && sess.providerSettings.codex) /* gsd:provider-literal-allowed */ || {};
+
+    // alpha.6: include `provider` in the body so the server's ad-hoc
+    // fallback can persist settings for Codex Desktop panes that were
+    // right-click-opened (no Myrlin store record yet). When a store record
+    // exists the server ignores body.provider and uses session.provider.
+    // Read the provider id from the pane's data-provider attribute (set by
+    // openTerminalInPane / restored layout); fall back to the Codex id
+    // because this factory only fires on Codex panes via the dispatcher.
+    const paneElForMenu = document.getElementById(`term-pane-${slotIdx}`);
+    const codexProviderId = (paneElForMenu && paneElForMenu.dataset && paneElForMenu.dataset.provider) || 'codex'; /* gsd:provider-literal-allowed (Codex pane default for this menu factory) */
+    const putSettings = async (partial) => {
+      const next = { ...codexSettings, ...partial };
+      try {
+        await this.api('PUT', '/api/sessions/' + encodeURIComponent(sessionId) + '/provider-settings', {
+          settings: next,
+          provider: codexProviderId,
+        });
+        if (!sess.providerSettings) sess.providerSettings = {};
+        sess.providerSettings.codex = next; // gsd:provider-literal-allowed
+        // Also mirror into the ad-hoc cache so the strip render path
+        // (which falls back to adHocProviderSettings) sees the change
+        // even when the session has no Myrlin store record.
+        if (!this.state.adHocProviderSettings) this.state.adHocProviderSettings = {};
+        if (!this.state.adHocProviderSettings.codex /* gsd:provider-literal-allowed */) this.state.adHocProviderSettings.codex = {}; // gsd:provider-literal-allowed
+        this.state.adHocProviderSettings.codex[sessionId] = next; // gsd:provider-literal-allowed
+        if (typeof this._renderCodexStatusStrip === 'function') {
+          this._renderCodexStatusStrip(slotIdx);
+        }
+        this.showToast('Codex settings updated — restart pane to apply', 'info');
+      } catch (err) {
+        this.showToast(err.message || 'Failed to update Codex settings', 'error');
+      }
+    };
+
+    // Catalog of accepted values per setting. Mirrors backend allow-lists.
+    const MODEL_OPTIONS = [
+      { id: 'gpt-5-codex', label: 'gpt-5-codex' },
+      { id: 'gpt-5', label: 'gpt-5' },
+      { id: 'o3', label: 'o3' },
+    ];
+    const SANDBOX_OPTIONS = [
+      { id: 'read-only', label: 'read-only' },
+      { id: 'workspace-write', label: 'workspace-write' },
+      { id: 'danger-full-access', label: 'danger-full-access (risky)' },
+    ];
+    const APPROVAL_OPTIONS = [
+      { id: 'untrusted', label: 'untrusted (prompt for unknown commands)' },
+      { id: 'on-failure', label: 'on-failure' },
+      { id: 'on-request', label: 'on-request' },
+      { id: 'never', label: 'never (auto-approve everything)' },
+    ];
+    const EFFORT_OPTIONS = [
+      { id: 'minimal', label: 'minimal' },
+      { id: 'low', label: 'low' },
+      { id: 'medium', label: 'medium' },
+      { id: 'high', label: 'high' },
+    ];
+    const FEATURE_OPTIONS = [
+      { id: 'web_search', label: 'Web search' },
+      { id: 'view_image', label: 'View images' },
+      { id: 'plan_tool', label: 'Plan tool' },
+      { id: 'apply_patch_tool', label: 'Apply patch tool' },
+    ];
+
+    const codexItems = [];
+
+    // 1. Model submenu
+    codexItems.push({
+      label: 'Model',
+      icon: '&#129504;',
+      hint: codexSettings.model || 'default',
+      submenu: MODEL_OPTIONS.map(opt => ({
+        label: opt.label,
+        action: () => putSettings({ model: opt.id }),
+        check: codexSettings.model === opt.id,
+      })),
+    });
+
+    // 2. Sandbox submenu
+    codexItems.push({
+      label: 'Sandbox',
+      icon: '&#128274;',
+      hint: codexSettings.sandbox || 'default',
+      submenu: SANDBOX_OPTIONS.map(opt => ({
+        label: opt.label,
+        action: () => putSettings({ sandbox: opt.id }),
+        check: codexSettings.sandbox === opt.id,
+        danger: opt.id === 'danger-full-access',
+      })),
+    });
+
+    // 3. Approval Policy submenu
+    codexItems.push({
+      label: 'Approval Policy',
+      icon: '&#9989;',
+      hint: codexSettings.approvalPolicy || 'default',
+      submenu: APPROVAL_OPTIONS.map(opt => ({
+        label: opt.label,
+        action: () => putSettings({ approvalPolicy: opt.id }),
+        check: codexSettings.approvalPolicy === opt.id,
+        danger: opt.id === 'never',
+      })),
+    });
+
+    // 4. Reasoning Effort submenu
+    codexItems.push({
+      label: 'Reasoning Effort',
+      icon: '&#128173;',
+      hint: codexSettings.reasoningEffort || 'default',
+      submenu: EFFORT_OPTIONS.map(opt => ({
+        label: opt.label,
+        action: () => putSettings({ reasoningEffort: opt.id }),
+        check: codexSettings.reasoningEffort === opt.id,
+      })),
+    });
+
+    // 5. Bypass toggle with confirmation modal
+    const isBypassOn = codexSettings.bypassApprovalsAndSandbox === true;
+    codexItems.push({
+      label: isBypassOn ? 'Bypass: ON (click to disable)' : 'Bypass Approvals & Sandbox',
+      icon: '&#9888;',
+      danger: true,
+      check: isBypassOn,
+      action: async () => {
+        if (isBypassOn) {
+          // Turning OFF a dangerous flag is safe; no confirmation needed.
+          await putSettings({ bypassApprovalsAndSandbox: false });
+          return;
+        }
+        // Turning ON: require explicit confirmation. The bypass flag
+        // disables BOTH the approval workflow AND the sandbox, so the
+        // session can read/write/exec anything the user can. Worth a
+        // second click before flipping.
+        const confirmed = await this.showConfirmModal({
+          title: 'Enable Bypass for Codex?',
+          message: 'This disables BOTH the approval workflow AND the sandbox for this Codex session. The session can read/write/execute anything you can. Continue?',
+          confirmText: 'Enable Bypass',
+          confirmClass: 'btn-danger',
+        });
+        if (confirmed) {
+          await putSettings({ bypassApprovalsAndSandbox: true });
+        }
+      },
+    });
+
+    // 6. Features submenu (multi-select via per-item toggle)
+    const activeFeatures = Array.isArray(codexSettings.features) ? codexSettings.features : [];
+    codexItems.push({
+      label: 'Features',
+      icon: '&#9881;',
+      hint: activeFeatures.length ? activeFeatures.join(', ') : 'none',
+      submenu: FEATURE_OPTIONS.map(opt => ({
+        label: opt.label,
+        action: () => {
+          const next = activeFeatures.includes(opt.id)
+            ? activeFeatures.filter(f => f !== opt.id)
+            : [...activeFeatures, opt.id];
+          putSettings({ features: next });
+        },
+        check: activeFeatures.includes(opt.id),
+      })),
+    });
+
+    return codexItems;
+  }
+
+  /**
+   * Render the Codex bottom status strip on a pane (Plan 22-01).
+   *
+   * Mirrors Codex Desktop's bottom bar: a single row of clickable chips
+   * showing model / sandbox / approval / effort / [BYPASS] / [features].
+   * Each chip click opens the corresponding submenu from
+   * _buildCodexPaneMenu anchored to the chip's screen rect, so settings
+   * are discoverable + changeable without right-clicking.
+   *
+   * Idempotent: safe to call multiple times on the same pane; the
+   * function replaces innerHTML on the existing strip if one exists.
+   * Bails (and removes any existing strip) on empty panes or non-Codex
+   * panes — the CSS selector restricts visibility too, but cleaning the
+   * DOM avoids leftover nodes after pane provider swaps.
+   *
+   * @param {number} slotIdx
+   */
+  _renderCodexStatusStrip(slotIdx) {
+    const paneEl = document.getElementById(`term-pane-${slotIdx}`);
+    if (!paneEl) return;
+    const isCodex = paneEl.dataset.provider === 'codex'; // gsd:provider-literal-allowed (CSS attribute selector match)
+    const isEmpty = paneEl.classList.contains('terminal-pane-empty');
+    let strip = paneEl.querySelector(':scope > .codex-pane-status');
+    if (!isCodex || isEmpty) {
+      if (strip) strip.remove();
+      return;
+    }
+    if (!strip) {
+      strip = document.createElement('div');
+      strip.className = 'codex-pane-status';
+      paneEl.appendChild(strip);
+      strip.addEventListener('click', (e) => this._onCodexStatusChipClick(e, slotIdx));
+    }
+    const tp = this.terminalPanes[slotIdx];
+    if (!tp) { strip.innerHTML = ''; return; }
+    const sessionId = tp.sessionId;
+    const allSessions = [
+      ...(this.state.sessions || []),
+      ...(this.state.allSessions || []),
+    ];
+    const sess = allSessions.find(s => s && s.id === sessionId) || {};
+    const adHoc = (this.state.adHocProviderSettings && this.state.adHocProviderSettings.codex /* gsd:provider-literal-allowed */) || {};
+    const settings = (sess.providerSettings && sess.providerSettings.codex) /* gsd:provider-literal-allowed */ || adHoc[sessionId] || {};
+
+    const esc = (s) => this.escapeHtml(String(s));
+    const chip = (key, label, value, isDefault, extraClass = '') => {
+      const cls = 'codex-status-chip' + (extraClass ? ' ' + extraClass : '');
+      const valCls = 'codex-status-chip-value' + (isDefault ? ' is-default' : '');
+      return `<span class="${cls}" data-chip="${esc(key)}">
+        <span class="codex-status-chip-label">${esc(label)}:</span>
+        <span class="${valCls}">${esc(value)}</span>
+      </span>`;
+    };
+
+    const chips = [];
+    chips.push(chip('model', 'model', settings.model || 'gpt-5-codex', !settings.model));
+    chips.push(chip('sandbox', 'sandbox', settings.sandbox || 'workspace-write', !settings.sandbox));
+    chips.push(chip('approval', 'approval', settings.approvalPolicy || 'on-request', !settings.approvalPolicy));
+    chips.push(chip('effort', 'effort', settings.reasoningEffort || 'medium', !settings.reasoningEffort));
+    if (settings.bypassApprovalsAndSandbox === true) {
+      chips.push(`<span class="codex-status-chip codex-status-chip-bypass" data-chip="bypass">BYPASS</span>`);
+    }
+    const activeFeatures = Array.isArray(settings.features) ? settings.features : [];
+    if (activeFeatures.length > 0) {
+      chips.push(chip('features', 'features', String(activeFeatures.length), false));
+    }
+    strip.innerHTML = chips.join('');
+  }
+
+  /**
+   * Click handler for chip clicks on the Codex status strip.
+   * Maps the chip's data-chip key to the matching submenu label produced
+   * by _buildCodexPaneMenu, then renders that submenu's items anchored to
+   * the chip's rect via the existing _renderContextItems renderer.
+   *
+   * @param {Event} e
+   * @param {number} slotIdx
+   */
+  _onCodexStatusChipClick(e, slotIdx) {
+    const chipEl = e.target.closest('.codex-status-chip');
+    if (!chipEl) return;
+    e.stopPropagation();
+    const key = chipEl.dataset.chip;
+    const tp = this.terminalPanes[slotIdx];
+    if (!tp) return;
+    const items = this._buildCodexPaneMenu(slotIdx, tp);
+    const labelMap = {
+      model: 'Model',
+      sandbox: 'Sandbox',
+      approval: 'Approval Policy',
+      effort: 'Reasoning Effort',
+      bypass: null, // bypass chip click triggers the same action as the menu item
+      features: 'Features',
+    };
+    const rect = chipEl.getBoundingClientRect();
+    if (key === 'bypass') {
+      // The bypass chip is only visible when bypass is ON. Clicking it
+      // toggles OFF (no confirmation required for disabling). Find the
+      // bypass item and fire its action directly.
+      const bypassItem = items.find(it => /Bypass/.test(it.label));
+      if (bypassItem && typeof bypassItem.action === 'function') bypassItem.action();
+      return;
+    }
+    const matchLabel = labelMap[key];
+    if (!matchLabel) return;
+    const item = items.find(it => it.label === matchLabel);
+    if (!item || !Array.isArray(item.submenu)) return;
+    // Render the submenu's items as a top-level menu anchored to the
+    // chip rect. Uses the existing _renderContextItems renderer that
+    // owns positioning + dismiss.
+    this._renderContextItems(matchLabel, item.submenu, rect.left, rect.bottom);
+  }
+
   showTerminalContextMenu(slotIdx, x, y) {
     const tp = this.terminalPanes[slotIdx];
     if (!tp) return;
@@ -10457,6 +12336,26 @@ class CWMApp {
             navigator.clipboard.writeText(selected);
             this.showToast('Copied to clipboard', 'success');
           }
+        },
+      });
+    }
+
+    // Save to Notes (only show when there's a selection)
+    if (tp.term && tp.term.hasSelection()) {
+      items.push({
+        label: 'Save to Notes', icon: '&#128221;', action: async () => {
+          const selected = tp.term.getSelection();
+          const ws = this.state.activeWorkspace;
+          if (!ws) { this.showToast('No active workspace', 'error'); return; }
+          const result = await this.showPromptModal({
+            title: 'Save to Notes',
+            fields: [{ key: 'text', type: 'textarea', value: selected }],
+            confirmText: 'Save Note'
+          });
+          if (!result) return;
+          await this.api('POST', '/api/workspaces/' + ws.id + '/docs/notes', { text: result.text.trim() });
+          this.loadDocs();
+          this.showToast('Saved to Notes', 'success');
         },
       });
     }
@@ -10550,7 +12449,10 @@ class CWMApp {
     }
 
     // ── Shared session management items ───────────────────────
-    const sessionItems = this._buildSessionContextItems(tp.sessionId);
+    // Plan 22-04: pass tp so the function can build an ad-hoc subset when
+    // no store record exists for tp.sessionId (Codex Desktop right-click,
+    // drag-dropped sessions, etc.).
+    const sessionItems = this._buildSessionContextItems(tp.sessionId, tp);
     if (sessionItems) {
       items.push({ type: 'sep' });
       items.push(...sessionItems);
@@ -10579,6 +12481,21 @@ class CWMApp {
       });
     }
 
+    // ── Provider-specific submenu (Plan 21-01) ────────────────
+    // Dispatch by data-provider on the pane element. The Codex pane gets
+    // a "Codex settings" submenu with model/sandbox/approval/effort/bypass/
+    // features; Claude panes get nothing here and fall through unchanged.
+    const paneElForProvider = document.getElementById(`term-pane-${slotIdx}`);
+    const paneProvider = paneElForProvider && paneElForProvider.dataset && paneElForProvider.dataset.provider;
+    if (paneProvider === 'codex') { // gsd:provider-literal-allowed (per-provider dispatch)
+      items.push({ type: 'sep' });
+      items.push({
+        label: 'Codex settings',
+        icon: '&#129504;',
+        submenu: this._buildCodexPaneMenu(slotIdx, tp),
+      });
+    }
+
     // ── Pane management ───────────────────────────────────────
     items.push({ type: 'sep' });
 
@@ -10602,10 +12519,35 @@ class CWMApp {
       },
     });
 
+    // ── Switch to view ────────────────────────────────────────
+    items.push({ type: 'sep' });
+    items.push({
+      label: 'Switch to view',
+      submenu: [
+        { label: 'Worktree Tasks', action: () => this.openViewInPane(slotIdx, 'tasks-worktree') },
+        { label: 'td Issues', action: () => this.openViewInPane(slotIdx, 'tasks-td') },
+        { label: 'Git Status', action: () => this.openViewInPane(slotIdx, 'tasks-git') },
+        { label: 'Files', action: () => this.openViewInPane(slotIdx, 'tasks-files') },
+        { label: 'Workspace Doc', action: () => this.openViewInPane(slotIdx, 'doc') },
+      ],
+    });
+
     this._renderContextItems(tp.sessionName || 'Terminal', items, x, y);
   }
 
   closeTerminalPane(slotIdx) {
+    // If our schedule popover is anchored on this pane's clock, close it.
+    if (window.SchedulePopover && window.SchedulePopover.anchor) {
+      const paneElForPopover = document.getElementById(`term-pane-${slotIdx}`);
+      if (paneElForPopover && paneElForPopover.contains(window.SchedulePopover.anchor)) {
+        window.SchedulePopover.close();
+      }
+    }
+    if (this._paneRefreshTimers[slotIdx]) {
+      clearInterval(this._paneRefreshTimers[slotIdx]);
+      delete this._paneRefreshTimers[slotIdx];
+    }
+
     const tp = this.terminalPanes[slotIdx];
     const sessionName = tp ? tp.sessionName : '';
 
@@ -10621,12 +12563,22 @@ class CWMApp {
     // Reset to empty state
     paneEl.classList.remove('terminal-pane-active');
     paneEl.classList.add('terminal-pane-empty');
+    paneEl.removeAttribute('data-provider');
     const titleEl = paneEl.querySelector('.terminal-pane-title');
     if (titleEl) titleEl.textContent = 'Drop a session here';
+    // Plan 22-02: hide and clear the provider pill when the pane empties.
+    const pillElClose = paneEl.querySelector('.pane-provider-pill');
+    if (pillElClose) { pillElClose.hidden = true; pillElClose.textContent = ''; pillElClose.removeAttribute('data-provider'); }
     const closeBtn = paneEl.querySelector('.terminal-pane-close');
     if (closeBtn) closeBtn.hidden = true;
     const uploadBtn3 = paneEl.querySelector('.terminal-pane-upload');
     if (uploadBtn3) uploadBtn3.hidden = true;
+    const scheduleBtn3 = paneEl.querySelector('.terminal-pane-schedule');
+    if (scheduleBtn3) {
+      scheduleBtn3.hidden = true;
+      const badge = scheduleBtn3.querySelector('.pane-schedule-count');
+      if (badge) { badge.textContent = ''; badge.hidden = true; }
+    }
     // Collapse any active expansion before closing
     this._collapseExpandPane(slotIdx);
     const expandBtn3 = paneEl.querySelector('.terminal-pane-expand');
@@ -10661,14 +12613,13 @@ class CWMApp {
       this.updateTerminalTabs();
     }
 
-    // Re-render sidebar to remove pane color pips
-    if (this.state.settings.paneColorHighlights) {
-      this.renderWorkspaces();
-    }
-
     if (sessionName) {
       this.showToast(`"${sessionName}" moved to background - drag it back to reconnect`, 'info');
     }
+
+    // Route through the centralised chokepoint so the sidebar indicator and
+    // server-persisted layout reflect the closed pane.
+    this.saveTerminalLayout();
   }
 
   /**
@@ -10941,6 +12892,7 @@ class CWMApp {
       const titleEl = paneEl ? paneEl.querySelector('.terminal-pane-title') : null;
       const closeBtn = paneEl ? paneEl.querySelector('.terminal-pane-close') : null;
       const uploadBtnEl = paneEl ? paneEl.querySelector('.terminal-pane-upload') : null;
+      const scheduleBtnEl = paneEl ? paneEl.querySelector('.terminal-pane-schedule') : null;
       const micBtnEl = paneEl ? paneEl.querySelector('.terminal-pane-mic') : null;
       if (!paneEl) return;
 
@@ -10951,6 +12903,7 @@ class CWMApp {
         if (titleEl) titleEl.textContent = tp.sessionName || tp.sessionId;
         if (closeBtn) closeBtn.hidden = false;
         if (uploadBtnEl) uploadBtnEl.hidden = false;
+        if (scheduleBtnEl) scheduleBtnEl.hidden = false;
         if (micBtnEl && this._speechRecognitionAvailable) micBtnEl.hidden = false;
         // Move the xterm element into the new container
         if (container && tp.term) {
@@ -10967,6 +12920,11 @@ class CWMApp {
         if (titleEl) titleEl.textContent = 'Drop a session here';
         if (closeBtn) closeBtn.hidden = true;
         if (uploadBtnEl) uploadBtnEl.hidden = true;
+        if (scheduleBtnEl) {
+          scheduleBtnEl.hidden = true;
+          const badge = scheduleBtnEl.querySelector('.pane-schedule-count');
+          if (badge) { badge.textContent = ''; badge.hidden = true; }
+        }
         if (micBtnEl) { micBtnEl.hidden = true; micBtnEl.classList.remove('mic-active'); }
         if (container) container.innerHTML = '';
       }
@@ -10989,6 +12947,10 @@ class CWMApp {
         if (tp) tp.safeFit();
       });
     });
+
+    // Route through the centralised chokepoint so the sidebar indicator and
+    // server-persisted layout reflect the swapped panes.
+    this.saveTerminalLayout();
   }
 
   updateTerminalGridLayout() {
@@ -11226,6 +13188,15 @@ class CWMApp {
       tp.setFocused(true);
       tp.focus();
     }
+
+    // If Tasks > td tab is visible and not manually pinned, update to this pane's project
+    if (this._activeTasksTab === 'td' && !this._tdPanelDirPinned) {
+      const newDir = tp && tp.spawnOpts && tp.spawnOpts.cwd ? tp.spawnOpts.cwd : null;
+      if (newDir && newDir !== this._tdPanelDir) {
+        this._tdPanelDir = newDir;
+        this.renderTasksTdPanel();
+      }
+    }
   }
 
   /**
@@ -11304,9 +13275,12 @@ class CWMApp {
     grid.addEventListener('touchmove', (e) => {
       // Only intercept when terminal is the active view on mobile
       if (!document.body.classList.contains('terminal-active')) return;
-      // Allow the touch event for xterm's internal scroll handling,
-      // but stop it from propagating to the page/body scroll.
-      e.stopPropagation();
+      // Scope this to the xterm viewport only — otherwise we eat touchmoves on
+      // pane headers / resize handles and break things like the
+      // DragDropTouch polyfill (which listens on document in bubble phase).
+      // We don't stop propagation here anymore to allow index.html's hack 
+      // preventing the polyfill from breaking xterm's native scroll on desktop touch.
+      // (The polyfill needs to be suppressed, index.html does it on document level).
     }, { passive: true });
   }
 
@@ -11315,7 +13289,8 @@ class CWMApp {
    * Only active on mobile. Scoped to terminal-grid to avoid sidebar conflicts.
    */
   initTerminalPaneSwipe() {
-    if (window.innerWidth > 768) return;
+    // Enable touch pane swipe on any touch-capable device, not just phones.
+    if (!('ontouchstart' in window) && navigator.maxTouchPoints === 0) return;
 
     const grid = this.els.terminalGrid;
     if (!grid) return;
@@ -11373,50 +13348,73 @@ class CWMApp {
   }
 
   _setupResizeDrag(handle, direction) {
-    handle.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-
+    const start = (clientX, clientY, isTouch) => {
       const grid = this.els.terminalGrid;
       const gridRect = grid.getBoundingClientRect();
 
-      // Create a full-screen overlay to capture mouse events during drag
-      const overlay = document.createElement('div');
-      overlay.style.cssText = `position:fixed;top:0;left:0;right:0;bottom:0;z-index:9999;cursor:${direction === 'col' ? 'col-resize' : 'row-resize'};`;
-      document.body.appendChild(overlay);
+      // Mouse drags use a full-screen overlay to keep the resize cursor and
+      // capture stray mouse events. Touch drags don't need it (no cursor;
+      // touch tracking persists outside the handle naturally).
+      let overlay = null;
+      if (!isTouch) {
+        overlay = document.createElement('div');
+        overlay.style.cssText = `position:fixed;top:0;left:0;right:0;bottom:0;z-index:9999;cursor:${direction === 'col' ? 'col-resize' : 'row-resize'};`;
+        document.body.appendChild(overlay);
+      }
 
       handle.classList.add('active');
 
-      const onMove = (e) => {
+      const move = (cx, cy) => {
         if (direction === 'col') {
-          const ratio = (e.clientX - gridRect.left) / gridRect.width;
+          const ratio = (cx - gridRect.left) / gridRect.width;
           const clamped = Math.max(0.15, Math.min(0.85, ratio));
           this._gridColSizes = [clamped, 1 - clamped];
         } else {
-          const ratio = (e.clientY - gridRect.top) / gridRect.height;
+          const ratio = (cy - gridRect.top) / gridRect.height;
           const clamped = Math.max(0.15, Math.min(0.85, ratio));
           this._gridRowSizes = [clamped, 1 - clamped];
         }
         this._applyGridSizes();
       };
 
-      const onUp = () => {
+      const onMouseMove = (e) => move(e.clientX, e.clientY);
+      const onTouchMove = (e) => {
+        e.preventDefault();
+        move(e.touches[0].clientX, e.touches[0].clientY);
+      };
+      // Capture phase, because the terminal-grid has a bubble-phase touchmove
+      // listener that calls stopPropagation() — would otherwise eat our event.
+      const touchOpts = { passive: false, capture: true };
+      const onEnd = () => {
         handle.classList.remove('active');
-        overlay.remove();
-        document.removeEventListener('mousemove', onMove);
-        document.removeEventListener('mouseup', onUp);
-        // Refit all terminals after resize completes
-        // safeFit() handles both the fit and sending resize to the server
-        this.terminalPanes.forEach(tp => {
-          if (tp) tp.safeFit();
-        });
-        // Persist split ratios for this tab group
+        if (overlay) overlay.remove();
+        document.removeEventListener('mousemove', onMouseMove);
+        document.removeEventListener('mouseup', onEnd);
+        document.removeEventListener('touchmove', onTouchMove, touchOpts);
+        document.removeEventListener('touchend', onEnd);
+        document.removeEventListener('touchcancel', onEnd);
+        this.terminalPanes.forEach(tp => { if (tp) tp.safeFit(); });
         this.saveTerminalLayout();
       };
 
-      document.addEventListener('mousemove', onMove);
-      document.addEventListener('mouseup', onUp);
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onEnd);
+      document.addEventListener('touchmove', onTouchMove, touchOpts);
+      document.addEventListener('touchend', onEnd);
+      document.addEventListener('touchcancel', onEnd);
+    };
+
+    handle.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      start(e.clientX, e.clientY, false);
     });
+    handle.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const t = e.touches[0];
+      start(t.clientX, t.clientY, true);
+    }, { passive: false });
   }
 
   /**
@@ -12044,16 +14042,54 @@ class CWMApp {
     if (this.els.docsRoadmapCount) this.els.docsRoadmapCount.textContent = (docs.roadmap || []).length;
     if (this.els.docsRulesCount) this.els.docsRulesCount.textContent = (docs.rules || []).length;
 
-    // Notes
+    // Notes — built with DOM APIs to support pin buttons safely (no user HTML injected)
     if (this.els.docsNotesList) {
-      this.els.docsNotesList.innerHTML = (docs.notes || []).length > 0
-        ? (docs.notes || []).map((n, i) => `
-          <div class="docs-item" data-index="${i}">
-            <span class="docs-note-time">${this.escapeHtml(n.timestamp || '')}</span>
-            <span class="docs-note-text">${this.escapeHtml(n.text)}</span>
-            <button class="docs-item-delete btn btn-ghost btn-icon btn-sm" data-section="notes" data-index="${i}" title="Remove">&times;</button>
-          </div>`).join('')
-        : '<div class="docs-empty">No notes yet. Click + to add one.</div>';
+      const notes = docs.notes || [];
+      while (this.els.docsNotesList.firstChild) {
+        this.els.docsNotesList.removeChild(this.els.docsNotesList.firstChild);
+      }
+      if (notes.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'docs-empty';
+        empty.textContent = 'No notes yet. Click + to add one.';
+        this.els.docsNotesList.appendChild(empty);
+      } else {
+        notes.forEach((n, noteIndex) => {
+          const noteRow = document.createElement('div');
+          noteRow.className = 'docs-item';
+          noteRow.dataset.index = noteIndex;
+
+          const timeSpan = document.createElement('span');
+          timeSpan.className = 'docs-note-time';
+          timeSpan.textContent = n.timestamp || '';
+          noteRow.appendChild(timeSpan);
+
+          const textSpan = document.createElement('span');
+          textSpan.className = 'docs-note-text';
+          textSpan.textContent = n.text;
+          noteRow.appendChild(textSpan);
+
+          const pinBtn = document.createElement('button');
+          pinBtn.className = 'doc-pin-btn btn btn-ghost btn-icon btn-sm';
+          pinBtn.textContent = '📌';
+          pinBtn.title = 'Pin to focused terminal session';
+          pinBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._toggleNotePin(noteIndex, pinBtn);
+          });
+          noteRow.appendChild(pinBtn);
+
+          const delBtn = document.createElement('button');
+          delBtn.className = 'docs-item-delete btn btn-ghost btn-icon btn-sm';
+          delBtn.dataset.section = 'notes';
+          delBtn.dataset.index = noteIndex;
+          delBtn.title = 'Remove';
+          delBtn.textContent = '×';
+          noteRow.appendChild(delBtn);
+
+          this.els.docsNotesList.appendChild(noteRow);
+        });
+      }
     }
 
     // Goals
@@ -12203,6 +14239,52 @@ class CWMApp {
     } catch (err) {
       this.showToast(err.message || 'Failed to save documentation', 'error');
     }
+  }
+
+  /**
+   * Toggle a pinned note on the currently focused terminal pane session.
+   * @param {number} noteIndex - 0-based index of the note in the workspace docs.notes array
+   * @param {HTMLButtonElement} buttonEl - The pin button element to update visually
+   */
+  async _toggleNotePin(noteIndex, buttonEl) {
+    const slot = this._activeTerminalSlot;
+    const tp = (slot !== null && slot !== undefined) ? this.terminalPanes[slot] : null;
+    if (!tp || !tp.sessionId) {
+      this.showToast('Focus a terminal pane first', 'error');
+      return;
+    }
+    const ws = this.state.activeWorkspace;
+    if (!ws) return;
+    const isPinned = buttonEl.classList.contains('pinned');
+    const action = isPinned ? 'unpin' : 'pin';
+    await this.api('POST', `/api/workspaces/${ws.id}/pinned-notes`, {
+      sessionId: tp.sessionId,
+      noteIndex,
+      action
+    });
+    buttonEl.classList.toggle('pinned', !isPinned);
+    await this._refreshPanePin(slot);
+  }
+
+  /**
+   * Refresh the pinned-notes badge on a terminal pane header.
+   * Shows/hides the badge button and updates the count label.
+   * @param {number} slotIdx - Terminal pane slot index (0-based)
+   */
+  async _refreshPanePin(slotIdx) {
+    const tp = this.terminalPanes[slotIdx];
+    if (!tp || !tp.sessionId) return;
+    const ws = this.state.activeWorkspace;
+    if (!ws) return;
+    const data = await this.api('GET', `/api/workspaces/${ws.id}/pinned-notes`);
+    const pins = data[tp.sessionId] || [];
+    const paneEl = document.getElementById(`term-pane-${slotIdx}`);
+    if (!paneEl) return;
+    const pinDocBtn = paneEl.querySelector('.terminal-pane-pinnedoc');
+    if (!pinDocBtn) return;
+    pinDocBtn.hidden = pins.length === 0;
+    const countEl = pinDocBtn.querySelector('.pane-pin-count');
+    if (countEl) countEl.textContent = pins.length > 0 ? pins.length : '';
   }
 
 
@@ -12904,7 +14986,17 @@ class CWMApp {
     if (group && group.panes && group.panes.length > 0) {
       group.panes.forEach(p => {
         if (p.sessionId && !this.terminalPanes[p.slot]) {
-          this.openTerminalInPane(p.slot, p.sessionId, p.sessionName || 'Terminal', p.spawnOpts || {});
+          // Plan 19-01 PTY-07: merge the persisted provider into spawnOpts so
+          // openTerminalInPane's explicit-provider branch sets paneEl.dataset.provider
+          // correctly even when state.allSessions is still empty. Layouts saved
+          // before this plan landed lack p.provider; the defensive default
+          // inside openTerminalInPane handles that case (lookup-then-claude).
+          const opts = { ...(p.spawnOpts || {}) };
+          if (p.provider && !opts.provider) opts.provider = p.provider;
+          this.openTerminalInPane(p.slot, p.sessionId, p.sessionName || 'Terminal', opts);
+          if (p.viewType) {
+            setTimeout(() => this.openViewInPane(p.slot, p.viewType, p.viewData || {}), 100);
+          }
         }
       });
     }
@@ -12936,7 +15028,10 @@ class CWMApp {
       ? `<span class="terminal-group-tab-pin" title="Pinned terminal" aria-label="Pinned">📌</span>`
       : '';
     const closeTitle = isPinned ? 'Unpin terminal' : 'Close tab';
-    return `<button class="terminal-group-tab${isActive ? ' active' : ''}${isPinned ? ' pinned' : ''}" data-group-id="${g.id}">
+    const tabColor = this.getTabColor(g.id);
+    return `<button class="terminal-group-tab${isActive ? ' active' : ''}${isPinned ? ' pinned' : ''}"
+      data-group-id="${g.id}"
+      style="--tab-color:var(--${tabColor})">
       <span class="terminal-group-tab-dot${hasActive ? '' : ' inactive'}"></span>
       ${pinIcon}<span class="terminal-group-tab-name">${this.escapeHtml(g.name)}</span>
       ${paneCount > 0 ? `<span class="terminal-group-tab-count">${paneCount}</span>` : ''}
@@ -13048,7 +15143,7 @@ class CWMApp {
         e.preventDefault();
         hdr.classList.remove('tab-drag-over');
         const swapSource = e.dataTransfer.getData('cwm/terminal-swap');
-        if (swapSource !== '') {
+        if (swapSource) {
           const srcSlot = parseInt(swapSource, 10);
           const folderTabs = this._tabGroups.filter(g => g.folderId === folderId);
           if (folderTabs.length > 0 && folderTabs[0].id !== this._activeGroupId) {
@@ -13138,7 +15233,7 @@ class CWMApp {
 
         // Handle terminal pane drop - move terminal to this tab group
         const swapSource = e.dataTransfer.getData('cwm/terminal-swap');
-        if (swapSource !== '') {
+        if (swapSource) {
           const srcSlot = parseInt(swapSource, 10);
           const targetGroupId = tab.dataset.groupId;
           if (targetGroupId !== this._activeGroupId) {
@@ -13405,11 +15500,24 @@ class CWMApp {
       const tp = this.terminalPanes[i];
       // Save live TerminalPanes for layout restore.
       if (tp && tp.sessionId) {
+        const paneEl = document.getElementById('term-pane-' + i);
+        const viewType = paneEl?.dataset?.viewType || null;
+        const viewData = viewType ? JSON.parse(paneEl?.dataset?.viewData || '{}') : {};
+        // Plan 19-01 PTY-07: persist the pane's provider tag explicitly so
+        // layout restore is deterministic even when discovery is empty at
+        // restore time (e.g., Codex toggled off between save and restore).
+        // Without this, openTerminalInPane would fall back to the allSessions
+        // lookup which is empty, and the pane would be re-tagged with the
+        // v1.1 default — visually mis-rendering Codex panes as Claude.
+        const paneProvider = (paneEl && paneEl.dataset && paneEl.dataset.provider) || 'claude'; // gsd:provider-literal-allowed (Phase 18 default)
         group.panes.push({
           slot: i,
           sessionId: tp.sessionId,
           sessionName: tp.sessionName,
+          provider: paneProvider,
           spawnOpts: tp.spawnOpts || {},
+          viewType,
+          viewData,
         });
       }
     }
@@ -13902,7 +16010,24 @@ class CWMApp {
     });
   }
 
+  /**
+   * Central chokepoint for tab/pane mutations. Performs three things in order:
+   *   1. Synchronously flushes live pane state via `saveCurrentGroupPanes()`.
+   *   2. Synchronously re-renders the sidebar via `renderWorkspaces()`.
+   *   3. Schedules a debounced (500ms) PUT to /api/layout for server persistence.
+   * Callers that mutate `terminalPanes` or `_tabGroups` should route through
+   * this method rather than calling `renderWorkspaces()` themselves. Note:
+   * `renderWorkspaces()` does not feed back into `saveTerminalLayout()`, so
+   * there is no recursion.
+   */
   saveTerminalLayout() {
+    // Flush live pane state into _tabGroups[*].panes synchronously so the
+    // sidebar indicator (which reads from _tabGroups) is fresh — the
+    // server PUT below stays debounced.
+    this.saveCurrentGroupPanes();
+    if (typeof this.renderWorkspaces === 'function') {
+      this.renderWorkspaces();
+    }
     clearTimeout(this._layoutSaveTimer);
     this._layoutSaveTimer = setTimeout(async () => {
       this.saveCurrentGroupPanes();
@@ -14225,6 +16350,15 @@ class CWMApp {
 
     const { summary, timeline, byModel, byWorkspace, sessions } = data;
 
+    // Phase 18-04 (COST-03): when any enabled provider is cost-unsupported
+    // (Codex today), the aggregate cards / breakdowns disclose "(Claude only)"
+    // so users understand the totals exclude Codex traffic rather than
+    // assuming Codex usage was zero. Computed once from state.providers.
+    const providers = this.state.providers || [];
+    const claudeOnly = Array.isArray(providers)
+      && providers.some(p => p && p.enabled && p.supportsCost === false);
+    const claudeOnlySuffix = claudeOnly ? ' (Claude only)' : '';
+
     // Format currency helper
     const fmtCost = (v) => {
       if (v >= 100) return '$' + v.toFixed(0);
@@ -14265,12 +16399,12 @@ class CWMApp {
       (summary.totalTokens.cacheWrite || 0) + (summary.totalTokens.cacheRead || 0);
     html += `<div class="costs-summary">
       <div class="costs-card">
-        <div class="costs-card-label">Total Cost</div>
+        <div class="costs-card-label">Total Cost${claudeOnlySuffix}</div>
         <div class="costs-card-value green">${fmtCost(summary.totalCost)}</div>
         <div class="costs-card-sub">${fmtTokens(totalTokenCount)} tokens</div>
       </div>
       <div class="costs-card">
-        <div class="costs-card-label">${this.escapeHtml(summary.periodLabel)}</div>
+        <div class="costs-card-label">${this.escapeHtml(summary.periodLabel)}${claudeOnlySuffix}</div>
         <div class="costs-card-value blue">${fmtCost(summary.periodCost)}</div>
         <div class="costs-card-sub">${summary.messageCount} messages</div>
       </div>
@@ -14298,6 +16432,15 @@ class CWMApp {
 
     // ── Breakdown: By Model + By Workspace ──
     html += '<div class="costs-breakdown">';
+
+    // Phase 18-04 (COST-03): inline disclosure note above the breakdowns so
+    // the "(Claude only)" suffix on the summary cards is not the only signal.
+    // The byModel and byWorkspace data is Claude-only by nature today (the
+    // cost worker walks Claude JSONL transcripts) so a one-line note is
+    // sufficient; full Codex cost tracking is v1.3 scope.
+    if (claudeOnly) {
+      html += '<div class="costs-note" style="grid-column: 1 / -1; font-size: 12px; color: var(--text-tertiary); margin-bottom: 4px;">Codex cost tracking not yet supported; aggregates reflect Claude usage only.</div>';
+    }
 
     // By Model
     html += '<div class="costs-breakdown-card"><h3 class="costs-breakdown-title">By Model</h3>';
@@ -14357,10 +16500,19 @@ class CWMApp {
         </tr></thead>
         <tbody id="costs-sessions-tbody">`;
       for (const s of sessions.slice(0, 50)) {
-        html += `<tr data-session-id="${s.id}" class="costs-session-row">
+        // Phase 18-04 (COST-02/03): per-row em-dash for cost-unsupported
+        // providers. data-provider rides the row so per-provider styling
+        // can be added without re-render. The provider field is populated
+        // server-side by /api/cost/dashboard (Phase 18-04 server change).
+        const rowLacksCost = this._sessionProviderLacksCost(s);
+        const rowProvider = this.escapeHtml(s.provider || 'claude'); /* gsd:provider-literal-allowed */
+        const costCell = rowLacksCost
+          ? `<td class="cost-cell cost-cell-na" title="Cost not tracked for this provider">&mdash;</td>`
+          : `<td class="cost-cell">${fmtCost(s.cost)}</td>`;
+        html += `<tr data-session-id="${s.id}" data-provider="${rowProvider}" class="costs-session-row">
           <td class="name-cell" title="${this.escapeHtml(s.name)}">${this.escapeHtml(s.name)}</td>
           <td class="workspace-cell" title="${this.escapeHtml(s.workspaceName)}">${this.escapeHtml(s.workspaceName)}</td>
-          <td class="cost-cell">${fmtCost(s.cost)}</td>
+          ${costCell}
           <td>${s.messageCount}</td>
           <td class="model-cell">${fmtModel(s.model)}</td>
         </tr>`;
@@ -14483,10 +16635,18 @@ class CWMApp {
 
     let rowsHtml = '';
     for (const s of sorted.slice(0, 50)) {
-      rowsHtml += `<tr data-session-id="${s.id}" class="costs-session-row" style="cursor:pointer">
+      // Phase 18-04 (COST-02/03): mirror the initial-render's em-dash
+      // logic on every sort re-render so the disclosure does not drop
+      // when the user clicks a column header.
+      const rowLacksCost = this._sessionProviderLacksCost(s);
+      const rowProvider = this.escapeHtml(s.provider || 'claude'); /* gsd:provider-literal-allowed */
+      const costCell = rowLacksCost
+        ? `<td class="cost-cell cost-cell-na" title="Cost not tracked for this provider">&mdash;</td>`
+        : `<td class="cost-cell">${fmtCost(s.cost)}</td>`;
+      rowsHtml += `<tr data-session-id="${s.id}" data-provider="${rowProvider}" class="costs-session-row" style="cursor:pointer">
         <td class="name-cell" title="${this.escapeHtml(s.name)}">${this.escapeHtml(s.name)}</td>
         <td class="workspace-cell" title="${this.escapeHtml(s.workspaceName)}">${this.escapeHtml(s.workspaceName)}</td>
-        <td class="cost-cell">${fmtCost(s.cost)}</td>
+        ${costCell}
         <td>${s.messageCount}</td>
         <td class="model-cell">${fmtModel(s.model)}</td>
       </tr>`;
@@ -15622,7 +17782,7 @@ class CWMApp {
           name: result.branch + ' worktree',
           workspaceId,
           workingDir: data.path,
-          command: 'claude',
+          command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
         });
         await this.loadSessions();
       }
@@ -15674,7 +17834,7 @@ class CWMApp {
         name: result.featureName,
         workspaceId,
         workingDir: sessionDir,
-        command: 'claude',
+        command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
         topic: 'Feature: ' + result.featureName,
       });
 
@@ -16420,10 +18580,19 @@ class CWMApp {
         const snippet = this.highlightSearchQuery(this.escapeHtml(r.snippet || r.preview || ''), query);
         const sessionId = this.escapeHtml(r.sessionId || '');
         const role = this.escapeHtml(r.role || r.type || '');
+        // Phase 18-04 (SRCH-05): each search result carries the provider id
+        // on data-provider so a CSS selector can color the
+        // .search-result-provider chip via var(--provider-{id}-accent).
+        // The chip text is the provider id uppercased; the default below
+        // is the v1.1 back-compat value for results from pre-v1.2 servers.
+        const providerId = r.provider || 'claude'; /* gsd:provider-literal-allowed */
+        const providerAttr = this.escapeHtml(providerId);
+        const providerLabel = this.escapeHtml(providerId.toUpperCase());
 
         return `
-          <div class="search-result" data-session-id="${sessionId}" data-project-path="${this.escapeHtml(r.projectPath || '')}">
+          <div class="search-result" data-session-id="${sessionId}" data-project-path="${this.escapeHtml(r.projectPath || '')}" data-provider="${providerAttr}">
             <div class="search-result-header">
+              <span class="search-result-provider">${providerLabel}</span>
               <span class="search-result-project">${projectName}</span>
               <span class="search-result-time">${timeStr}</span>
             </div>
@@ -16532,7 +18701,7 @@ class CWMApp {
               name: `${dirName} - continued`,
               workspaceId: session.workspaceId,
               workingDir: session.workingDir || '',
-              command: 'claude',
+              command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
               topic: `Continued from: ${session.name || session.id}`,
             };
             if (session.model) payload.model = session.model;
@@ -16710,6 +18879,74 @@ class CWMApp {
     this.showToast('Image sent to session', 'success');
   }
 
+  /**
+   * Look up a provider entry in state.providers by id. Returns the bare
+   * provider tile object loaded from GET /api/providers (shape:
+   * {id, displayName, accentToken, enabled, available, supportsCost}) or
+   * null when the registry has not loaded yet OR the id is unknown.
+   * Phase 18-04 (COST-02/03): callers consult this before deciding whether
+   * to render a cost badge or to disclose "(Claude only)" on aggregates.
+   * @param {string} id Provider id to resolve.
+   * @returns {Object|null} The provider tile object, or null if not loaded.
+   */
+  _getProviderById(id) {
+    if (!id) return null;
+    const providers = this.state.providers || [];
+    if (!Array.isArray(providers)) return null;
+    return providers.find(p => p && p.id === id) || null;
+  }
+
+  /**
+   * Plan 19-02: resolve the CLI binary name for a provider id, used at the
+   * 5 spawn sites that previously hardcoded the default Claude literal
+   * (AI find-session card, project drops, workspace drops). Reads from the
+   * fetched spec map first (window.CWMProviderSpecs, populated by
+   * fetchProviderSpecs) so new providers light up without frontend edits.
+   * Falls back to the state.providers list if specs are not yet available,
+   * then to the v1.1 back-compat default (see marker line below).
+   *
+   * Marker rationale: the literal on the final fallback line is the
+   * back-compat default (v1.1 callers passed no provider id at all; the
+   * literal preserves their behavior). Marked per the grep gate's
+   * exemption mechanism (see test/grep-gate.test.js).
+   *
+   * @param {string} providerId Provider id from session/project/UI context.
+   * @returns {string} The cliBinary string for the resolved provider.
+   */
+  getProviderCliBinary(providerId) {
+    const specs = (typeof window !== 'undefined' && window.CWMProviderSpecs) || null;
+    const spec = (specs && providerId && specs[providerId]) ||
+      (specs && specs.claude) || // gsd:provider-literal-allowed (Phase 19 fallback to Claude spec)
+      null;
+    if (spec && typeof spec.cliBinary === 'string' && spec.cliBinary.length > 0) {
+      return spec.cliBinary;
+    }
+    // Spec map not yet fetched: try state.providers (loaded by loadProviders).
+    const entry = this._getProviderById(providerId);
+    if (entry && typeof entry.cliBinary === 'string' && entry.cliBinary.length > 0) {
+      return entry.cliBinary;
+    }
+    // v1.1 back-compat default. Existing un-tagged callers expect Claude.
+    return 'claude'; // gsd:provider-literal-allowed (v1.1 back-compat default)
+  }
+
+  /**
+   * Convenience check for the cost-display branch. Returns true when the
+   * session's provider is known AND explicitly reports supportsCost:false.
+   * Returns false (i.e., do show cost) when the provider is unknown, has
+   * not loaded yet, or is anything other than an explicit "no" so the
+   * Claude/cost-tracked path remains the default for new providers.
+   * @param {Object} session Session object with optional .provider field.
+   * @returns {boolean} true if the session's provider is cost-unsupported.
+   */
+  _sessionProviderLacksCost(session) {
+    if (!session) return false;
+    const id = session.provider || 'claude'; /* gsd:provider-literal-allowed */
+    const entry = this._getProviderById(id);
+    if (!entry) return false;
+    return entry.supportsCost === false;
+  }
+
   /* ─── Session Cost Cache (best-effort, non-blocking) ──────── */
 
   _getSessionCostCached(sessionId) {
@@ -16769,6 +19006,14 @@ class CWMApp {
       // Find the session element in the sidebar
       const sessionEl = list.querySelector(`[data-session-id="${sid}"]`);
       if (!sessionEl) continue;
+
+      // Phase 18-04 (COST-02): if the row already displays the em-dash
+      // "not tracked" badge, LEAVE IT ALONE. A stale cost arriving from a
+      // batch fetch (e.g., during a provider toggle race) must not silently
+      // replace the disclosure with a dollar amount. The render-side
+      // branch in renderSessionItem already decided the row's provider
+      // lacks cost support; trust that decision until next full re-render.
+      if (sessionEl.querySelector('.session-badge-cost-na')) continue;
 
       // Try to find an existing cost badge
       let badge = sessionEl.querySelector('.session-badge-cost');
@@ -17710,8 +19955,11 @@ class CWMApp {
 
     try {
       // Fetch discovered projects
+      // Phase 18-04: native v1.2 shape (Phase 15 back-compat shim retired).
+      // Same merge helper as loadProjects/discoverSessions so the launcher
+      // sees the sorted-by-mtime flat list it expects.
       const data = await this.api('GET', '/api/discover');
-      const discovered = data.projects || [];
+      const discovered = this._mergeProjectsByProvider(data.projects || {});
 
       // Build session count map from current sessions for frecency ranking
       const sessionsByDir = {};
@@ -18018,7 +20266,7 @@ class CWMApp {
         name,
         workingDir: dir,
         workspaceId,
-        command: 'claude',
+        command: 'claude', // gsd:provider-literal-allowed (v1.1 frontend default; refactor deferred to Phase 18)
       };
       if (model) payload.model = model;
 

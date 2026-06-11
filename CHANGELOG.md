@@ -5,6 +5,243 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.0-alpha.9] - 2026-05-11
+
+### Added
+
+- **Settings page left-side category rail.** Sticky nav inside the Settings panel listing every category from the registry plus an explicit "Providers" entry. Click any item to smooth-scroll to that section; a scroll-spy keeps the active item highlighted as you scroll naturally. Plays with all 13 Catppuccin themes via existing tokens (`--mauve` accent, `--surface-1` hover). Builds automatically from `settingsRegistry`; async Providers section joins the rail after it renders.
+
+### Changed
+
+- **Autostart Scheduled Task pins `PORT=3457`** (matching the current Cloudflared tunnel mapping) via a small `scripts/autostart-wrapper.cmd` shim emitted by `setup-autostart.ps1`. Without this pin, a reboot would default the workbook to `:3456` and silently break `workbook.myrlin.dev`. The wrapper is gitignored (user-specific paths).
+
+## [1.2.0-alpha.8] - 2026-05-11
+
+### Added
+
+- **Codex bottom status strip on every Codex pane** (Plan 22-01). 26px chip row absolutely positioned along the bottom edge of `data-provider="codex"` panes showing `model · sandbox · approval · effort · [BYPASS]? · [features N]?`. Each chip is clickable — opens the matching submenu from `_buildCodexPaneMenu` anchored to the chip rect. Bypass chip only renders when bypass is ON (red, `letter-spacing` 0.08em, impossible to miss). `/api/discover` now returns `adHocProviderSettings` so the strip hydrates immediately for discovered Codex Desktop sessions without a Myrlin store record.
+- **Auto-discovery for Codex sessions** (Plan 22-03). New `fs.watch` on `$CODEX_HOME/sessions` with 500ms debounce + 5-minute fallback poll. The provider's `init({onChange})` wires through the registry; server invalidates `_discoverCache` and broadcasts SSE `discover:refreshed`. Frontend re-fetches `/api/discover` on the event. New Codex CLI / Codex Desktop sessions appear in the sidebar within ~1 second of being created. Subagent filter from alpha.1 still in effect.
+- **`scripts/setup-cloudflared.ps1`** — idempotent installer/refresher for the `workbook.myrlin.dev` tunnel config. Reads the current `~/.cloudflared/config.yml`, patches the workbook hostname's upstream port (currently 3457 on this PC, was 3456), validates ingress, and prompts for a service restart.
+- **`scripts/setup-power-never-sleep.ps1`** — applies "never sleep / never turn off display" on AC and disables hibernate so the tunnel stays reachable.
+- **`docs/OPERATIONS.md`** — runbook for the three auto-restart layers, Cloudflare assets, log locations, Service Token rotation, port-mismatch recovery, and failure scenarios.
+
+## [1.2.0-alpha.7] - 2026-05-11
+
+### Fixed
+
+- **Ad-hoc pane right-click menu was nearly empty.** `_buildSessionContextItems` bailed with `return null` when the upstream session id was not in the Myrlin store, erasing the entire shared block (Start/Stop, Model, Naming, Tags, Insights, etc.) from the right-click menu on Codex Desktop panes opened via "Open in Terminal" (Plan 22-04). New `_buildAdHocSessionContextItems` factory returns the universal subset that works without a store record: Naming (Rename Pane + Auto Title), Insights (Summarize + Copy ID + Copy Path), and "Add to <active workspace>" adoption.
+- **"Session doesn't exist" when starting Bypass on an adopted Codex session.** `POST /api/sessions` silently dropped the `provider` field from the request body, so adopted Codex sessions persisted as untagged → defaulted to Claude via the read-side normalizer → `Start (Bypass)` launched `claude --dangerously-skip-permissions` against a Codex UUID. Now the route validates and forwards `provider`. `launchSession` also got provider-aware: Claude uses `--dangerously-skip-permissions`, Codex uses `--dangerously-bypass-approvals-and-sandbox`.
+- **Settings search hid the Providers section when typing "provider".** The static settings registry has no entries containing the word; the renderer early-returned with "No matching settings" before the async `_renderProvidersSection` could run. Now the filter-empty path still kicks the async section.
+
+### Changed
+
+- **Stronger provider differentiation** (Plan 22-02). Pane tint 4% → 8%, top accent 3px → 4px, tint tokens 6% → 10%. New `.pane-provider-pill` in every pane header (green dot + "Codex" / mauve dot + "Claude"). Sidebar `.ws-session-item`, `.project-session-item`, and `.project-accordion` all carry a 3px provider stripe. Theme-safe via `--provider-{id}-accent`.
+- **Visible workspace group membership** (Plan 22-05). Each grouped workspace row shows a 4px left-edge stripe in the group's color and a `.ws-group-chip` with the group name; hovering the chip reveals a × button that calls `removeWorkspaceFromGroup`. Click handler intercepts the × before row activation.
+
+### Tests
+
+- Added `test/adhoc-pane-menu.test.js` (8), `test/provider-label-pill.test.js` (10), `test/workspace-group-ux.test.js` (9). Updated `test/css-tokens.test.js` to accept any tint percentage in [1..99] (the Pitfall 7 guard still enforces var()-only references).
+
+### Deferred to alpha.8
+
+- Codex pane bottom status strip with 6 clickable chips (Plan 22-01).
+- Auto-discovery via `fs.watch` + 5-min fallback poll (Plan 22-03).
+- Cloudflared tunnel + always-on workbook.myrlin.dev (brainstorm pending).
+
+## [1.2.0-alpha.6] - 2026-05-11
+
+### Fixed
+
+- **Codex settings menu items 404'd on right-click-opened Codex Desktop panes.** Enabling bypass (or changing any of the 6 menu items) on a Codex pane that was opened via right-click "Open in Terminal" returned "Session not found." The PUT `/api/sessions/:id/provider-settings` endpoint required a Myrlin store record, but discovered Codex Desktop sessions use the upstream Codex UUID directly as the pane id and never get a store record until the user adds them to a workspace. Architectural root cause: the alpha.4 settings persistence model only addressed managed sessions, not ad-hoc panes.
+
+### Changed
+
+- **New state slot `providerSessionSettings`** stores per-(provider, upstreamSessionId) settings bundles for ad-hoc sessions. `pty-manager` looks up this slot when no store record exists for the pane, so settings persist across pane restarts even for never-saved Codex Desktop sessions.
+- **PUT route now accepts `provider` in the body** as a fallback when the URL `:id` is not in `store.sessions`. Provider id is validated against `^[a-z][a-z0-9_-]{0,32}$` and the upstream session id against the existing shell-safe regex. Same per-key enum validation runs in both paths.
+- **Diagnostic spawn log line.** `pty-manager` now logs `[PTY] spawn provider=... sessionId=... resumeSessionId=... providerSettings=...` once per spawn so `logs/server.log` shows what flags entered the descriptor when a CLI-level "session not found" is reported. Settings keys are enum/short so no sensitive data leaks.
+
+### Tests
+
+- Added 5 new ad-hoc cases to `test/codex-settings-route.test.js` (13 total): 200 on ad-hoc PUT with `body.provider`, 404 on ad-hoc PUT without `body.provider`, 404 on malformed provider id, 400 on enum violation in ad-hoc path, 400 on shell-unsafe url :id.
+
+## [1.2.0-alpha.5] - 2026-05-11
+
+### Fixed
+
+- **"Session id cannot be found" when right-clicking a Codex Desktop session and choosing Open in Terminal.** `showProjectSessionContextMenu` hardcoded the Claude CLI binary for its Open in Terminal action and its Add to Project POST. Right-clicking any Codex (or future-provider) session in Discovered Projects sent `claude resume <codex-uuid>` to the PTY, and Claude rightly refused because the UUID lives in `~/.codex/sessions/`, not `~/.claude/projects/`. The contextmenu dispatcher now forwards `sessionItem.dataset.provider` and the menu factory resolves the CLI via `getProviderCliBinary(provider)`. Drag-drop already did the right thing (Plan 19-02 closed that loop); this closes the right-click loop too. Reported by Arthur. Added regression test `test/project-session-resume-provider.test.js`.
+
+### Added
+
+- **True boot-time auto-start (Windows).** `scripts/setup-autostart.ps1` now registers `Myrlin-Workbook` as a Scheduled Task with `AtStartup` trigger + S4U logon, so the workbook starts the moment the machine boots — no user login needed. Three-strike Task Scheduler restart-on-failure policy covers the rare case where the supervisor itself dies. To install: `powershell -ExecutionPolicy Bypass -File scripts/setup-autostart.ps1`. Cleans up the legacy `CWM-GUI-AutoStart` task on upgrade.
+- **Supervisor never gives up (default).** `CWM_MAX_RESTARTS` default raised from `20` to `Infinity` so an unattended autostart session never throws up its hands. Set `CWM_MAX_RESTARTS=20` for debug runs that want to fail loud. Added exponential back-off after 5 consecutive fast-fails (capped at 60s) so a wedged port or bad config doesn't burn CPU.
+
+## [1.2.0-alpha.4] - 2026-05-11
+
+### Added
+
+- **Right-click "Codex settings" submenu on Codex panes.** Surfaces all six per-session knobs in one menu: model (gpt-5-codex / gpt-5 / o3), sandbox (read-only / workspace-write / danger-full-access), approval policy (untrusted / on-failure / on-request / never), reasoning effort (minimal / low / medium / high), bypass toggle, and features (web_search, view_image, plan_tool, apply_patch_tool). Claude panes are unaffected — the menu dispatches on `data-provider`.
+- **Per-session provider settings persistence.** New `state.sessions[id].providerSettings.codex` bundle persists each Codex session's knobs. New store helpers `updateSessionProviderSettings()` and `getSessionProviderSettings()` keep the surface narrow.
+- **New API: `PUT /api/sessions/:id/provider-settings`.** Validates against per-key enum allow-lists, rejects shell-unsafe values via the same `SHELL_UNSAFE` regex used elsewhere in `server.js`, persists through `store.updateSessionProviderSettings()`. Returns 404 on unknown session id, 400 on validation failure, 401 without auth.
+- **Spawn wiring.** `codexProvider.spawnCommand` now consumes an optional `providerSettings` field and emits the canonical Codex CLI argv: `-m <model>`, `-s <sandbox>`, `-a <approvalPolicy>`, `-c model_reasoning_effort="<effort>"`, `--dangerously-bypass-approvals-and-sandbox`, `--enable <feature>` pairs. Unknown values are dropped with a `console.warn` (no throw). Positional `resume <id>` stays last so flag-shaped session ids cannot be misparsed. `pty-manager` reads the per-session bundle from the store on every spawn so settings changes take effect on the next pane restart.
+- **Bypass confirmation modal.** Enabling the `--dangerously-bypass-approvals-and-sandbox` flag routes through `showConfirmModal` with a red action button. Turning the flag OFF is a single click (no confirmation needed; weakening the sandbox is dangerous, restoring it is not).
+
+### Tests
+
+- Added `test/codex-settings-route.test.js` (8 tests) — happy-path triple, bypass toggle, features array, unknown key 400, enum-violating value 400, shell-unsafe value 400, unknown session 404, missing auth 401.
+- Added `test/pane-context-menu.test.js` (9 tests) — string-match gate asserting `_buildCodexPaneMenu` exists, dispatches by `dataset.provider`, includes all 6 designed items, and routes bypass through `showConfirmModal`.
+- Extended `test/codex-spawn.test.js` with 9 new tests covering each providerSettings → CLI flag translation, drop-unknown semantics, and the `resume <id>` last-position invariant.
+
+## [1.2.0-alpha.3] - 2026-05-11
+
+### Changed
+
+- **Codex panes now visually distinct.** Bumped per-provider pane styling from a 1px top accent + 24px fade to a 3px top accent + 2px bottom accent + 64px tint fade + ~4% saturation whole-pane background derived from each provider's Catppuccin token. Claude panes get a mauve treatment, Codex get green; works across all 13 themes via `color-mix()`. The xterm canvas still paints opaque over its own area so text contrast is unaffected (Pitfall F still satisfied). Updated `test/css-tokens.test.js` Pitfall F guard to allow any 16-128px tint cutoff instead of pinning to 24px exactly.
+
+### Planned (deferred to v1.2.0-alpha.4)
+
+- Right-click "Codex settings" submenu on Codex panes surfacing model, sandbox, approval policy, reasoning effort, bypass toggle, and feature flags. Plan written to `.planning/phases/21-codex-pane-customization/21-01-PLAN.md`.
+
+## [1.2.0-alpha.2] - 2026-05-11
+
+### Fixed
+
+- **ChatGPT tab in Discovered Projects showed 0 even with Codex sessions on disk.** `groupProviderSessionsForUI()` built project accordion buckets without a `provider` field on the bucket itself (only the inner session records carried `provider`). The frontend's `renderProjects` filter at `app.js` reads `p.provider` on the bucket with a `|| claude-id` fallback, so every non-Claude bucket was misidentified as Claude and filtered out when the ChatGPT tab was selected. Fixed by setting `bucket.provider = provider.id` in the server helper. Frontend `_mergeProjectsByProvider` now also stamps the provider id from the outer response key as a defense-in-depth fallback for older servers or future providers that bypass the helper. Added regression test in `test/discover-route.test.js`. Reported by Arthur.
+
+## [1.2.0-alpha.1] - 2026-05-11
+
+### Fixed
+
+- **Codex discovery showed subagent threads as conversations.** Codex Desktop spawns explorer-role subagents (Pascal, Linnaeus, Copernicus, etc.) from a parent user thread; each subagent gets its own rollout file with `payload.source.subagent.thread_spawn` set. The discover module was treating these as user conversations and surfacing them in the sidebar, inflating the list (e.g., 34 entries for a user with only 5 actual conversations). Now filtered at session_meta read time in both the fast-path and walk-fallback. Subagent rollouts remain on disk and remain parseable when a parent thread's transcript references them. Added regression test `test/codex-discover.test.js` Test 9. Reported by Arthur.
+
+## [1.2.0-alpha.0] - 2026-05-11
+
+> **Alpha release.** First publishable cut of v1.2 Multi-Provider Chat Discovery. Ships under the `alpha` npm dist-tag; install with `npm i myrlin-workbook@alpha`. Existing users on `latest` (v0.9.36) are unaffected. Production-ready stable v1.2 follows after dogfooding.
+
+### Added
+
+- **Multi-provider session support.** Myrlin now manages sessions from multiple AI coding CLIs through a clean `Provider` abstraction at `src/providers/`. Ships Claude Code (existing) + ChatGPT Codex (new). Gemini and others drop in via the same interface in v1.3.
+- **ChatGPT Codex provider.** Discovers Codex sessions from `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl` (default `~/.codex`), parses the RolloutLine envelope schema (`session_meta`, `turn_context`, `event_msg`, `response_item`, `compacted`), supports pre-0.45 bare-JSON fallback, runs `codex resume <id>` as a full PTY pane. Off by default; enable via Settings → Providers.
+- **Sidebar provider tabs.** New tab strip in the sidebar header filters discovered sessions by provider (All / Claude / ChatGPT). Tab state persists in localStorage; switching preserves scroll position; badges show per-provider session counts and update live via SSE.
+- **Per-provider visual identity.** Each session item, project accordion, and terminal pane carries a `data-provider` attribute. CSS tokens `--provider-claude-accent` (mauve), `--provider-codex-accent` (green), `--provider-gemini-accent` (blue, reserved) cascade through all 13 themes automatically via the existing Catppuccin palette.
+- **Settings → Providers section.** One tile per registered provider with toggle switch, accent swatch, and CLI availability check. Disabling a provider with running PTYs shows a confirmation modal warning that sessions will continue but cannot be restarted.
+- **Per-provider PTY behaviors.** Idle detection, Shift+Enter key bindings, and bracketed paste are all dispatched per-pane based on the active session's provider. No cross-contamination between Claude and Codex panes.
+- **API additions (additive only, no breaking changes):**
+  - `GET /api/providers` — returns `[{id, displayName, accentToken, enabled, available, supportsCost, cliBinary}]`
+  - `PUT /api/providers/:id/enabled` — toggles a provider; calls `provider.init()` or `provider.dispose()` with 5s timeouts
+  - `GET /api/discover` — now returns `{projects: {claude: [...], codex: [...]}}` keyed by provider id; `?legacy=1` retains v1.1 array shape for one release
+  - `GET /api/search` — `Promise.allSettled` dispatcher across enabled providers; each result carries `provider` field; response includes `partial: true` + `timedOutProviders: [...]` on timeout
+  - All `GET /api/sessions` and `GET /api/workspaces/:id` records now carry a `provider` field (defaults to `'claude'` for backward compat)
+- **State migration v1 → v2.** Schema bump with layered defense: explicit `migrateStateV1toV2()` + read-side defensive `provider: 'claude'` default. `_migrateBackupFiles()` runs unconditionally on init. Idempotent on re-launch; refuses to start with clear error on corrupt fixture.
+- **Cost tracking discipline.** `Provider.supportsCost()` is mandatory in the interface. Codex sessions show `—` with "Cost not tracked for this provider" tooltip — never $0.00. Aggregate cost totals exclude unsupported providers and disclose "(Claude only)" on aggregates. Real cost tracking for non-Claude providers will follow in v1.3.
+- **Grep gate (CI).** `test/grep-gate.test.js` enforces zero `'claude'` or `'codex'` string literals outside `src/providers/`. Legitimate exceptions carry `// gsd:provider-literal-allowed` markers. Prevents the abstraction from rotting as future providers are added.
+- **Drag-drop preserves provider.** Dragging a session across workspaces preserves its provider tag in the receiving `/api/sessions` request.
+
+### Changed
+
+- **Internal refactor.** Existing Claude code (~600 LOC) relocated from `src/web/server.js` into `src/providers/claude/{index,discover,parse,path-decode,spawn,search}.js`. No user-facing behavior change.
+- **pty-manager pass-through mode.** Provider returns a `SpawnDescriptor`; pty-manager owns `node-pty.spawn`. Non-default-command spawns (scheduler/td/templates) bypass the provider lookup entirely.
+- **Search per-provider.** Each provider now implements `search({query, limit, timeBudgetMs})`. The server endpoint dispatches via `Promise.allSettled`. Claude-only search latency unchanged.
+
+### Fixed
+
+- Provider-tagged sessions in mixed-workspace scenarios now correctly route artifact reads through `getProviderForSession(session)`, eliminating the implicit "always Claude" assumption that prevented mixing providers in one workspace.
+
+### Note for users
+
+- **This is an alpha.** Install with `npm i myrlin-workbook@alpha`. The `latest` tag still points at v0.9.36 (Claude-only stable). Feedback welcome via GitHub issues.
+- **Codex CLI required for ChatGPT support.** Install `@openai/codex` separately. Myrlin only discovers and runs the CLI; it does not bundle it.
+- **State auto-migrates on first launch.** No user action required. Backup files are migrated alongside the live file.
+
+### Note for contributors
+
+- New top-level `src/providers/` directory with one subdirectory per provider. To add a new provider, copy `src/providers/codex/` as a template, implement the 13-method `Provider` interface (see `docs/PROVIDER-INTERFACE.md`), and register in `src/providers/index.js`.
+- Test count: 260+ across 24 standalone files (up from 109 in v0.9.36). New phase-specific tests live under `test/<feature>.test.js` and are wired via `test/run.js`.
+
+## [0.9.36] - 2026-05-10
+
+### Changed
+
+- **Slimmed npm tarball** - The v0.9.35 tarball was 2.6 MB across 345 files because `.planning/` (GSD planning docs), `mobile/` (separate React Native app), and `logs/` (runtime logs) were not excluded from npm pack. Added all three to `.npmignore`. Also scrubbed `.planning/` from the full git history via `git filter-repo` (98 files, ~600 KB). The npm package now ships only what is needed to run the workbook.
+
+### Note for contributors
+
+Git history was rewritten on `main` to remove 98 ephemeral planning docs from `.planning/`. Existing clones will need to re-clone or rebase: `git fetch && git reset --hard origin/main`. All substantive commit content (code, docs, mobile app source) is preserved; only `.planning/` artifacts were removed.
+
+## [0.9.35] - 2026-05-09
+
+### Fixed
+
+- **Mobile sidebar and tab strip not scrollable** - The drag-drop-touch polyfill was loaded with `?autoload`, which uses default config (no press-hold mode). Default behavior treats any touch movement on a draggable element as a drag-start. Since sidebar workspace items, session items, kanban cards, and pane tabs are all `draggable="true"`, finger swipes on those areas were intercepted as drag attempts instead of passing through to native scroll. Replaced `?autoload` with explicit `enableDragDropTouch()` call using `isPressHoldMode: true` and a 350ms press-hold delay. Drag now requires a deliberate long-press; ordinary swipes scroll.
+
+## [0.9.34] - 2026-05-06
+
+### Added
+
+- **Cross-tab session pips with click-to-navigate** - Sidebar pips now show one entry per place a session is open across all tab groups (was: only the current tab). Each pip is a 10x10 two-color square: top stripe = tab's global positional color, bottom = pane slot color. Together they uniquely encode pane location. Tabs in the top strip carry a positional rainbow color (red, yellow, green, teal, blue, mauve). Click a pip to navigate to that tab+slot with a pulse animation drawing the eye to the target. Pure-data logic extracted to `instance-colors.js` (UMD wrapper). 13 new tests. Resolves #59. (PR #60 by @lreisinger)
+
+## [0.9.33] - 2026-05-03
+
+### Added
+
+- **Scheduled messages** - Server-side scheduler with per-pane popover for queuing shell commands to fire into a Claude session later. Supports once-after-delay, absolute time, and recurring intervals. Persists to `~/.myrlin/schedules.json` with atomic writes. Boot recovery skips missed once-shots and advances recurring schedules without catch-up. Skip handling when PTY is stopped, with consecutive-skip collapse and 50-row history cap. Floating clock button per pane with Active/History tabs. 32 new tests across two files. (PR #55 by @lreisinger)
+- **Header Height slider** - 35-80px range slider in Settings > Interface for live header bar resizing. Introduces a reusable `slider` setting type with configurable min/max/unit suffix. (PR #57 by @lreisinger)
+
+### Fixed
+
+- **Sessions binding to wrong Claude transcript** - Critical correctness fix. Bare spawns auto-added `claude --continue` whenever the cwd had any prior `.jsonl`, so a new Myrlin session in a busy directory resumed whichever transcript Claude considered most recent (often a sibling session's). Post-spawn detector picked the newest-mtime JSONL with no ownership check, so the wrong UUID stuck permanently. Now: drops `--continue` entirely (resume only via explicit `resumeSessionId`), uses pre-spawn JSONL snapshot + birthtime-aware hybrid `fs.watch`+rescan detector, refuses to backfill UUIDs already owned by another session, renames the misnamed `name` field to `claudeSessionId`. 6 new async watcher tests. (PR #58 by @lreisinger)
+- **Shift+Enter submitting instead of inserting newline** - Sent `\n` which Ink-based TUIs (Claude Code) treat as submit. Now sends `\x1b\r` (ESC+CR) per Anthropic's `/terminal-setup` recipe, plus calls `e.preventDefault()` so the browser doesn't bypass the custom handler via xterm's hidden textarea. (PR #56 by @lreisinger)
+
+### Internal
+
+- **Test runner integration** - `npm test` now runs the standalone test files (`pty-watcher.test.js`, `scheduler.test.js`, `scheduler-api.test.js`) after the main suite, so CI catches failures in any of them. Total: 96 tests across 4 files.
+
+## [0.9.32] - 2026-05-02
+
+### Added
+
+- **Progressive Web App (PWA) support** - Adds manifest.webmanifest with standalone display mode and a minimal service worker so users can "install" Myrlin on desktop or mobile for a native-like, full-screen experience. Requires HTTPS (typical PWA constraint). (PR #52 by @lreisinger)
+- **Mobile virtual keyboard toggle** - New toolbar button toggles `inputmode="none"` on xterm.js helper textareas. For tablet users with hardware keyboards (iPad + Magic Keyboard, Android + Bluetooth) who don't want the on-screen keyboard popping up. Setting persisted to localStorage; no-op on devices without soft keyboards. (PR #53 by @lreisinger)
+- **Comprehensive touch support** - Three categories of mobile/tablet fixes: (1) Touch-based pane resizing via touch events on the resize handles with widened hit areas. (2) HTML5 drag-and-drop polyfill (drag-drop-touch) so dragging sessions into panes works on iOS Safari and Android Chrome. (3) Terminal scroll gestures owned by xterm.js via stopImmediatePropagation on `.xterm-viewport` and `passive: false` listeners. Mobile detection upgraded from `innerWidth <= 768` to `navigator.maxTouchPoints` so tablet users in landscape get proper touch handling. (PR #54 by @lreisinger)
+
+### Fixed
+
+- **JS syntax error breaking login** - `const container` shadowed the parameter `container` in `renderTasksFilesPanel` and `renderTasksGitPanel`, causing `Identifier 'container' has already been declared` SyntaxError on login (class bodies are strict mode by default). Now reassigns the parameter directly. (PR #51 by @lreisinger)
+
+## [0.9.31] - 2026-04-28
+
+### Added
+
+- **Pane view system** - Any terminal pane slot can now show a structured view (Worktree Tasks, td Issues, Git Status, Files, or Workspace Doc) instead of or alongside a terminal session. Right-click an empty pane for "Open View" submenu, or right-click an active terminal for "Switch to view" submenu. Terminal sessions keep running hidden when a view is shown and restore instantly via the back button. viewType and viewData persist in layout.json across restarts. Git Status auto-refreshes every 10 seconds. (PR #49 by @croakingtoad)
+
+## [0.9.30] - 2026-04-27
+
+### Fixed
+
+- **posix_spawnp failed on macOS/Linux (reopened #4)** - The Feb fix for node-pty's spawn-helper permissions only worked when node-pty lived at `<package>/node_modules/node-pty/`. With npm hoisting and npx caches it often lives elsewhere, so the chmod was silently skipped. Postinstall now uses `require.resolve('node-pty')` to locate the actual package directory regardless of layout. Added a runtime fallback in `pty-manager.js` that re-checks and chmod's before requiring node-pty, covering `--ignore-scripts` installs and unusual cache layouts.
+
+## [0.9.29] - 2026-04-27
+
+### Added
+
+- **Session titles in discovered panel** - Discovered sidebar now shows Claude's custom session names (e.g. "fix-auth-issues") instead of truncated UUIDs. Reads last 128KB of JSONL via positioned tail read with reverse scan to find the most recent `custom-title` entry. Sidebar filter, Find a Conversation, and "Add to Project" all use the title. (PR #50 by @trevorh)
+
+### Fixed
+
+- **API key, AI session finder, voice punctuation broken** - Three endpoints called `store.getState()` which doesn't exist; the Store exposes `state` as a getter property. Fixed all three call sites. (PR #50 by @trevorh)
+- **Project paths with hook attachments resolved as missing** - 4KB head buffer in `getOriginalPathFromJsonl` was too small for hook attachment entries on line 2, truncating JSON.parse and causing path lookup to fail. Raised to 16KB with a string pre-filter. (PR #50 by @trevorh)
+- **Greyed-out projects despite existing directories** - Stub sessions (1-line permission-mode only) lack a `cwd` field. Now tries multiple JSONL files in the project directory instead of only the first alphabetical one. (PR #50 by @trevorh)
+
+## [0.9.28] - 2026-04-24
+
+### Added
+
+- **td panel active pane tracking** - Tasks > td tab now defaults to the focused terminal pane's project directory. New project dropdown in the toolbar lets you manually pin a specific td-initialized repo (won't follow pane changes after manual selection). Refresh button forces reload. New endpoints: `GET /api/td/projects` and `GET /api/td/issues?dir=<path>`. (PR #47 by @croakingtoad)
+- **Save to Notes + Pinned Notes** - Right-click selected text in a terminal to save it as a note in workspace Docs > Notes with timestamp. Each note can be pinned to a specific terminal session via the pin button. Panes with pinned notes show a badge with count; clicking opens a master/detail modal. Persistent storage in `~/.myrlin/pinned-notes/`. (PR #48 by @croakingtoad)
+
+### Fixed
+
+- **td list crash on empty repos** - `td list --json` returns `null` on repos with no issues, causing `Cannot read properties of null (reading 'issues')`. Added null guard. (PR #47 by @croakingtoad)
+
 ## [0.9.27] - 2026-04-21
 
 ### Added

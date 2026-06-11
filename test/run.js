@@ -6,9 +6,11 @@
 
 const path = require('path');
 
-// Force data directory to project-local ./state/ for test isolation
-// (prevents tests from reading/writing ~/.myrlin/ production data)
-process.env.CWM_DATA_DIR = path.join(__dirname, '..', 'state');
+// Sandbox the store into a fresh tmpdir before any module reads CWM_DATA_DIR.
+// See test/_test-data-dir.js. Previous implementation pointed at ./state/ which
+// is the PRODUCTION dir (was hidden behind the misleading "test isolation" comment)
+// and wiped real user data on 2026-05-11.
+require('./_test-data-dir');
 
 // Simple test framework
 let passed = 0;
@@ -47,14 +49,20 @@ function assertNotNull(val, msg) {
 }
 
 // ──────────────────────────────────────────────────────
-// Clean state before tests - PRESERVES production state
+// Clean state between tests. Points at the SAME directory the store reads
+// from (the sandbox tmpdir created by ./_test-data-dir, set in CWM_DATA_DIR).
+// If we pointed at ./state/ here, cleanState() would delete files the store
+// doesn't read, every test would inherit the previous test's data, and
+// ~5 store-CRUD tests would fail with "Expected 1, got 11" style errors.
 const fs = require('fs');
-const stateDir = path.join(__dirname, '..', 'state');
+const stateDir = process.env.CWM_DATA_DIR || path.join(__dirname, '..', 'state');
 const stateFile = path.join(stateDir, 'workspaces.json');
 const backupFile = path.join(stateDir, 'workspaces.backup.json');
 const backupsDir = path.join(stateDir, 'backups');
 
-// Save production state files before tests so they can be restored after
+// Legacy: the save/restore-prod block existed when tests ran against the
+// real ./state/ dir. The sandbox now isolates them, but the block is kept
+// as a no-op safety net for anyone running with CWM_TEST_ALLOW_PROD_DIR=1.
 const savedStateFile = stateFile + '.test-save';
 const savedBackupFile = backupFile + '.test-save';
 if (fs.existsSync(stateFile)) fs.copyFileSync(stateFile, savedStateFile);
@@ -120,7 +128,7 @@ suite('Store - Initialization');
 test('creates a new store with default state', () => {
   const store = freshStore();
   assertNotNull(store.state);
-  assertEqual(store.state.version, 1);
+  assertEqual(store.state.version, 2);
   assertEqual(Object.keys(store.workspaces).length, 0);
   assertEqual(Object.keys(store.sessions).length, 0);
   assert(store.settings.autoRecover === true);
@@ -721,6 +729,10 @@ test('AUTH_PASSWORD is not exported from auth module', () => {
   assertEqual(authExports.AUTH_PASSWORD, undefined, 'AUTH_PASSWORD should not be exported');
 });
 
+// ──────────────────────────────────────────────────────
+// Brain - local fork feature (claude-mem knowledge graph)
+// ──────────────────────────────────────────────────────
+
 suite('Brain DB - Read-only claude-mem wrapper');
 
 test('status() is graceful when DB missing', () => {
@@ -824,6 +836,77 @@ test('buildGraph unknown scope returns empty with reason', () => {
 });
 
 // ──────────────────────────────────────────────────────
+// Discovery - Custom Title Extraction
+// ──────────────────────────────────────────────────────
+
+suite('Discovery - extractCustomTitle');
+
+const { extractCustomTitle } = require('../src/web/server');
+const tmpDir = path.join(__dirname, '..', 'state', '_test_jsonl');
+if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+
+function writeTmpJsonl(name, lines) {
+  const p = path.join(tmpDir, name);
+  fs.writeFileSync(p, lines.join('\n'), 'utf8');
+  return p;
+}
+
+test('extracts title from a single custom-title entry', () => {
+  const p = writeTmpJsonl('single.jsonl', [
+    '{"type":"permission-mode","permissionMode":"default","sessionId":"aaa"}',
+    '{"type":"custom-title","customTitle":"my-feature","sessionId":"aaa"}',
+    '{"type":"user","message":{"role":"user","content":"hello"}}',
+  ]);
+  assertEqual(extractCustomTitle(p), 'my-feature');
+});
+
+test('returns the last title when renamed', () => {
+  const p = writeTmpJsonl('renamed.jsonl', [
+    '{"type":"custom-title","customTitle":"old-name","sessionId":"bbb"}',
+    '{"type":"user","message":{"role":"user","content":"do stuff"}}',
+    '{"type":"custom-title","customTitle":"new-name","sessionId":"bbb"}',
+  ]);
+  assertEqual(extractCustomTitle(p), 'new-name');
+});
+
+test('returns null when no custom-title exists', () => {
+  const p = writeTmpJsonl('notitle.jsonl', [
+    '{"type":"permission-mode","permissionMode":"default","sessionId":"ccc"}',
+    '{"type":"user","message":{"role":"user","content":"hello"}}',
+  ]);
+  assertEqual(extractCustomTitle(p), null);
+});
+
+test('returns null for malformed JSON on custom-title line', () => {
+  const p = writeTmpJsonl('malformed.jsonl', [
+    '{"type":"permission-mode","sessionId":"ddd"}',
+    '{"type":"custom-title" BROKEN JSON',
+  ]);
+  assertEqual(extractCustomTitle(p), null);
+});
+
+test('returns null for nonexistent file', () => {
+  assertEqual(extractCustomTitle(path.join(tmpDir, 'nonexistent.jsonl')), null);
+});
+
+test('finds title in tail of large file', () => {
+  // Pad with 20KB of filler lines so the title is only in the last 16KB
+  const filler = [];
+  for (let i = 0; i < 200; i++) {
+    filler.push(`{"type":"user","message":{"role":"user","content":"${'x'.repeat(100)}"}}`);
+  }
+  filler.push('{"type":"custom-title","customTitle":"deep-title","sessionId":"eee"}');
+  const p = writeTmpJsonl('large.jsonl', filler);
+  assertEqual(extractCustomTitle(p), 'deep-title');
+});
+
+// Clean up temp files
+try {
+  for (const f of fs.readdirSync(tmpDir)) fs.unlinkSync(path.join(tmpDir, f));
+  fs.rmdirSync(tmpDir);
+} catch (_) {}
+
+// ──────────────────────────────────────────────────────
 // Results
 
 console.log('\n  ' + '─'.repeat(42));
@@ -833,4 +916,60 @@ console.log('  ' + '─'.repeat(42) + '\n');
 // Restore production state files that were saved before tests
 restoreState();
 
-process.exit(failed > 0 ? 1 : 0);
+// Run standalone test files (each has its own runner). Pass results count
+// through to the final exit code so CI catches failures in any of them.
+const { spawnSync } = require('child_process');
+const standaloneTests = [
+  'pty-watcher.test.js',
+  'scheduler.test.js',
+  'scheduler-api.test.js',
+  'instance-colors.test.js',
+  'providers-registry.test.js', // Plan 14-01: Provider registry contract (ABST-01/02/05/06/07, COST-01)
+  'migration.test.js', // Plan 14-02: State schema v1 -> v2 migration (MIG-01..MIG-06)
+  'pty-passthrough.test.js', // Plan 14-04: PTY pass-through descriptor flow (PTY-01, PTY-03)
+  'cost-worker-via-claude.test.js', // Plan 14-04: claudeProvider.costAdapter wiring (COST-04)
+  'grep-gate.test.js', // Plan 14-05: Forbidden provider-name literals outside src/providers/ (ABST-04)
+  'find-jsonl-refactor.test.js', // Plan 15-01: getProviderForSession + claudeProvider.findArtifactPath (DISC-03)
+  'providers-endpoints.test.js', // Plan 15-03: GET/PUT /api/providers (DISC-06, DISC-07)
+  'discover-route.test.js', // Plan 15-02: per-provider GET /api/discover dispatcher + ?legacy=1 (DISC-01/02/04/05)
+  'search-dispatch.test.js', // Plan 16-01: GET /api/search Promise.allSettled dispatcher (SRCH-01/02/03/04/06)
+  'codex-parse.test.js',     // Plan 17-01: RolloutLine envelope + bare-JSON wrap (CDX-03/04/05/08)
+  'codex-discover.test.js',  // Plan 17-01: session_index.jsonl fast-path + walk-fallback + CODEX_HOME (CDX-01/02/07)
+  'codex-schema.test.js',    // Plan 17-01: canonical schema fixture + drift gate (CDX-09)
+  'codex-spawn.test.js',     // Plan 17-02: SpawnDescriptor + CODEX_HOME scoping (CDX-07 spawn half)
+  'codex-search.test.js',    // Plan 17-02: snippet search + compacted exclusion (CDX-05/06)
+  'css-tokens.test.js',         // Plan 18-01: :root provider tokens and selectors (UI-04, UI-05)
+  'data-provider-attr.test.js', // Plan 18-01: data-provider on render sites (UI-03)
+  'provider-tabs.test.js',      // Plan 18-02: sidebar provider tab strip + scroll preservation (UI-01/02/07/08/09)
+  'settings-providers.test.js', // Plan 18-03: Settings Providers section + toggle confirmation modal (SET-01..06)
+  'cost-display.test.js',       // Plan 18-04: provider-aware cost badges + dashboard disclosure (COST-02/03)
+  'search-render.test.js',      // Plan 18-04: search-result provider chip + accent (SRCH-05)
+  'dragdrop-provider.test.js',  // Plan 18-04: drag-drop provider propagation + legacy shim removal (UI-10)
+  'layout-provider-persist.test.js', // Plan 19-01: layout pane records persist provider for deterministic restore (PTY-07)
+  'pty-codex-spawn.test.js',         // Plan 19-01: Codex spawn dispatch through registry-driven sentinel + per-spawn env scoping (PTY-02, PTY-08)
+  'idle-signal-dispatch.test.js',    // Plan 19-02: frontend idle dispatch through per-provider spec (PTY-04)
+  'keybindings-dispatch.test.js',    // Plan 19-02: Shift+Enter dispatch + backend-frontend parity (PTY-05)
+  'idle-signal-parity.test.js',      // Plan 19-02: backend.isIdleSignal vs frontend regex parity (PTY-04 drift gate)
+  'bracketed-paste-isolation.test.js', // Plan 19-02: per-pane paste listener scope (PTY-06)
+  'codex-settings-route.test.js',    // Plan 21-01: PUT /api/sessions/:id/provider-settings (Codex menu persistence)
+  'pane-context-menu.test.js',       // Plan 21-01: Codex pane right-click menu structure gate
+  'project-session-resume-provider.test.js', // alpha.5 bug fix: discovered-session right-click routes by provider
+  'adhoc-pane-menu.test.js',         // Plan 22-04: ad-hoc pane right-click menu reduced fallback
+  'provider-label-pill.test.js',     // Plan 22-02: pane provider pill + sidebar stripes
+  'workspace-group-ux.test.js',      // Plan 22-05: workspace group color stripe + chip
+  'codex-status-strip.test.js',      // Plan 22-01: Codex bottom status strip + chip click handlers
+  'codex-discover-watcher.test.js',  // Plan 22-03: fs.watch debounce + 5-min fallback poll
+  'settings-nav-rail.test.js',       // alpha.9: left-side category rail for settings panel
+];
+
+let standaloneFailed = 0;
+for (const file of standaloneTests) {
+  const filePath = path.join(__dirname, file);
+  if (!require('fs').existsSync(filePath)) continue;
+  console.log(`\n  \x1b[1m\x1b[36m  Running ${file}\x1b[0m`);
+  console.log('  ' + '─'.repeat(42));
+  const result = spawnSync(process.execPath, [filePath], { stdio: 'inherit' });
+  if (result.status !== 0) standaloneFailed++;
+}
+
+process.exit(failed > 0 || standaloneFailed > 0 ? 1 : 0);

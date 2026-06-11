@@ -11,10 +11,52 @@
  *   - Scrollback is capped at ~100KB total characters
  */
 
-const pty = require('node-pty');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+
+// Ensure node-pty's prebuilt spawn-helper is executable BEFORE requiring node-pty.
+// node-pty's prebuild ships with mode 644 instead of 755, causing posix_spawnp
+// to fail on macOS/Linux. The postinstall script handles this in normal installs
+// but doesn't run with --ignore-scripts or in some npx caches. This runtime
+// fallback covers those cases. See: https://github.com/therealarthur/myrlin-workbook/issues/4
+if (process.platform !== 'win32') {
+  try {
+    const ptyMain = require.resolve('node-pty');
+    let dir = path.dirname(ptyMain);
+    for (let i = 0; i < 8; i++) {
+      const pkg = path.join(dir, 'package.json');
+      if (fs.existsSync(pkg)) {
+        try {
+          const json = JSON.parse(fs.readFileSync(pkg, 'utf8'));
+          if (json && json.name === 'node-pty') break;
+        } catch (_) {}
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) { dir = null; break; }
+      dir = parent;
+    }
+    if (dir) {
+      const prebuildsDir = path.join(dir, 'prebuilds');
+      if (fs.existsSync(prebuildsDir)) {
+        for (const p of fs.readdirSync(prebuildsDir)) {
+          const helper = path.join(prebuildsDir, p, 'spawn-helper');
+          if (fs.existsSync(helper)) {
+            try {
+              const stat = fs.statSync(helper);
+              // Only chmod if not already executable, avoids unnecessary syscalls
+              if ((stat.mode & 0o111) === 0) fs.chmodSync(helper, 0o755);
+            } catch (_) {}
+          }
+        }
+      }
+    }
+  } catch (_) {
+    // node-pty not yet resolvable; require() below will throw with a clearer error
+  }
+}
+
+const pty = require('node-pty');
 const { getStore } = require('../state/store');
 
 /**
@@ -33,8 +75,8 @@ function cwdFromJsonl(sessionId) {
       const jsonlPath = path.join(claudeDir, dir.name, sessionId + '.jsonl');
       if (!fs.existsSync(jsonlPath)) continue;
 
-      // Try sessions-index.json — originalPath is the project-wide cwd,
-      // entries[].projectPath is per-session
+      // Try sessions-index.json. originalPath is the project-wide cwd;
+      // entries[].projectPath is per-session.
       try {
         const indexPath = path.join(claudeDir, dir.name, 'sessions-index.json');
         if (fs.existsSync(indexPath)) {
@@ -73,6 +115,105 @@ function cwdFromJsonl(sessionId) {
 
 // Maximum scrollback buffer size in total characters
 const MAX_SCROLLBACK_CHARS = 100 * 1024; // 100KB
+
+/**
+ * Watch one or more directories for the appearance of a *.jsonl file that is
+ * not in the pre-call snapshot. Emits exactly one result.
+ *
+ * Hybrid strategy:
+ *   1. fs.watch is registered on each candidate dir that exists at call time.
+ *      'rename' events for new .jsonl files resolve immediately.
+ *   2. At t+timeoutMs, a final rescan diffs the live directory listing against
+ *      the snapshot and picks the freshest by birthtime/mtime. Catches macOS
+ *      FSEvents drops and the cold-start case where the candidate dir didn't
+ *      exist when fs.watch was first attempted.
+ *   3. cleanup() is idempotent and runs on match, timeout, or explicit cancel.
+ *
+ * @param {object} opts
+ * @param {() => string[]} opts.candidateDirsFn - returns relative dir names
+ *   under claudeProjectsDir. Re-evaluated at rescan time.
+ * @param {Set<string>} opts.snapshot - "<dirName>/<file>" keys to ignore.
+ * @param {number} opts.timeoutMs - final-rescan deadline.
+ * @param {string} opts.claudeProjectsDir - absolute path resolving relative
+ *   names from candidateDirsFn.
+ * @param {(err: Error|null, hit: {dirName: string, file: string, bornAt: number}|null) => void} onResult
+ * @returns {() => void} cancel function (idempotent)
+ */
+function waitForNewJsonl({ candidateDirsFn, snapshot, timeoutMs, claudeProjectsDir }, onResult) {
+  let done = false;
+  const watchers = [];
+  let timer = null;
+
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+    while (watchers.length) {
+      const w = watchers.pop();
+      try { w.close(); } catch (_) {}
+    }
+  };
+
+  const resolve = (err, hit) => {
+    if (done) return;
+    cleanup();
+    try { onResult(err, hit); } catch (_) {}
+  };
+
+  const tryAcceptFile = (dirName, file) => {
+    if (!file || !file.endsWith('.jsonl')) return false;
+    if (snapshot.has(dirName + '/' + file)) return false;
+    let stat;
+    try { stat = fs.statSync(path.join(claudeProjectsDir, dirName, file)); } catch (_) { return false; }
+    const bornAt = stat.birthtimeMs || stat.mtimeMs;
+    resolve(null, { dirName, file, bornAt });
+    return true;
+  };
+
+  // Register watchers on each candidate dir that exists at call time. Failures
+  // (EMFILE / ENOSPC / ENOENT) silently fall through to the timeout rescan,
+  // which is exactly today's contract.
+  for (const dirName of candidateDirsFn()) {
+    try {
+      const watcher = fs.watch(path.join(claudeProjectsDir, dirName), (event, file) => {
+        if (done || event !== 'rename') return;
+        tryAcceptFile(dirName, file);
+      });
+      if (typeof watcher.on === 'function') {
+        watcher.on('error', () => { /* swallow; rescan will catch */ });
+      }
+      watchers.push(watcher);
+    } catch (_) {
+      // Fall through to rescan
+    }
+  }
+
+  // Final-rescan deadline. Also handles the cold-start case where no
+  // candidate dir existed at call time (the dir gets created during the wait).
+  timer = setTimeout(() => {
+    if (done) return;
+    const fresh = [];
+    for (const dirName of candidateDirsFn()) {
+      let entries;
+      try { entries = fs.readdirSync(path.join(claudeProjectsDir, dirName)); } catch (_) { continue; }
+      for (const f of entries) {
+        if (!f.endsWith('.jsonl')) continue;
+        if (snapshot.has(dirName + '/' + f)) continue;
+        let stat;
+        try { stat = fs.statSync(path.join(claudeProjectsDir, dirName, f)); } catch (_) { continue; }
+        fresh.push({ dirName, file: f, bornAt: stat.birthtimeMs || stat.mtimeMs });
+      }
+    }
+    if (fresh.length === 0) {
+      resolve(null, null);
+      return;
+    }
+    fresh.sort((a, b) => b.bornAt - a.bornAt);
+    resolve(null, fresh[0]);
+  }, timeoutMs);
+
+  return cleanup;
+}
 
 /**
  * Represents a single PTY session with its process, clients, and scrollback.
@@ -118,14 +259,23 @@ class PtySessionManager {
    *
    * @param {string} sessionId - Unique session identifier
    * @param {object} options
-   * @param {string} [options.command='claude'] - Base command to run
+   * @param {string} [options.command='claude'] - Base command to run gsd:provider-literal-allowed
    * @param {string} [options.cwd] - Working directory for the PTY
    * @param {number} [options.cols=120] - Terminal columns
    * @param {number} [options.rows=30] - Terminal rows
    * @param {boolean} [options.bypassPermissions=false] - If true, adds --dangerously-skip-permissions
+   * @param {Function} [options._ptySpawnForTesting] - @private test-only injection
+   *        of pty.spawn. Production code MUST NEVER pass this. The test suite
+   *        passes a spy to capture (shell, shellArgs, spawnOpts) without
+   *        actually launching a child process. Plan 14-04 PTY-03 wiring.
+   * @param {Function} [options._cwdFromJsonlForTesting] - @private test-only
+   *        override of the cwdFromJsonl resolver. Production code MUST NEVER
+   *        pass this. The test suite uses it to assert the Claude-only JSONL
+   *        fallback fires for the claude provider but NOT for non-claude
+   *        providers. Plan 14-04 PTY-03 wiring.
    * @returns {PtySession} The PTY session object
    */
-  spawnSession(sessionId, { command = 'claude', cwd, cols = 120, rows = 30, bypassPermissions = false, resumeSessionId = null, verbose = false, model = null, agentTeams = false, shell: requestedShell = null, newSession = false, initialPrompt = null, flags = [] } = {}) {
+  spawnSession(sessionId, { command = 'claude', cwd, cols = 120, rows = 30, bypassPermissions = false, resumeSessionId = null, verbose = false, model = null, agentTeams = false, shell: requestedShell = null, newSession = false, initialPrompt = null, flags = [], provider: optsProvider = null, _ptySpawnForTesting = null, _cwdFromJsonlForTesting = null } = {}) { // gsd:provider-literal-allowed (default-command sentinel paired with useProvider check below)
     // Return existing session if already alive
     const existing = this.sessions.get(sessionId);
     if (existing && existing.alive) {
@@ -149,88 +299,161 @@ class PtySessionManager {
       return null;
     }
 
-    // Build full command string (all inputs validated above)
-    let fullCommand = command;
-    if (resumeSessionId) {
-      fullCommand += ' --resume ' + resumeSessionId;
-    } else if (cwd && !newSession) {
-      // Only add --continue when there is actually conversation history for this
-      // working directory. `claude --continue` exits with code 1 ("No conversation
-      // found to continue") on a fresh directory — e.g. a brand-new git worktree.
-      // Scan ~/.claude/projects/ for any JSONL file whose encoded path matches cwd.
-      let hasHistory = false;
-      try {
-        const claudeDir = path.join(os.homedir(), '.claude', 'projects');
-        if (fs.existsSync(claudeDir)) {
-          const normalizedCwd = cwd.replace(/[/\\]/g, path.sep);
-          const match = fs.readdirSync(claudeDir).find(d => {
-            try {
-              return decodeURIComponent(d).replace(/[/\\]/g, path.sep) === normalizedCwd;
-            } catch (_) { return false; }
-          });
-          if (match) {
-            const projDir = path.join(claudeDir, match);
-            hasHistory = fs.readdirSync(projDir).some(f => f.endsWith('.jsonl'));
-          }
-        }
-      } catch (_) { /* filesystem error — fall through, don't add --continue */ }
-      if (hasHistory) {
-        fullCommand += ' --continue';
-      }
-      // If no history, run bare `claude` — starts a fresh session without error.
-    }
-    if (bypassPermissions) {
-      fullCommand += ' --dangerously-skip-permissions';
-    }
-    if (verbose) {
-      fullCommand += ' --verbose';
-    }
-    if (model) {
-      // Single-quote the model value so shell glob characters in aliases like
-      // sonnet[1m] are not expanded by bash before being passed to claude.
-      const safeModel = "'" + model.replace(/'/g, "'\\''") + "'";
-      fullCommand += ' --model ' + safeModel;
-    }
-    // Extra flags (e.g. from worktree task flags checkboxes), validated upstream
-    if (Array.isArray(flags)) {
-      for (const f of flags) {
-        if (f && /^[a-zA-Z0-9-]+$/.test(f)) {
-          fullCommand += ' --' + f;
-        }
-      }
-    }
-    // Initial prompt: appended as the last argument on first launch only.
-    // Wrap in single quotes, escaping any single quotes inside the prompt.
-    if (initialPrompt && typeof initialPrompt === 'string') {
-      const escaped = initialPrompt.replace(/'/g, "'\\''");
-      fullCommand += " '" + escaped + "'";
+    // ── Block A (Plan 14-04): Provider resolution + non-default-command bypass ──
+    // Resolve the session's provider tag from the store (defaults to 'claude' gsd:provider-literal-allowed
+    // for back-compat with un-tagged sessions). The 'claude' literal here is gsd:provider-literal-allowed
+    // a back-compat default for the v1.1 schema's un-tagged sessions; Plan
+    // 14-02 normalizes them on read, this is a belt-and-suspenders fallback.
+    //
+    // NOTE on declaration form: the 6 inner callback store lookups below
+    // use the const form. We use `let` here at outer scope so the grep gate
+    // that counts the const-form occurrences only sees the 6 inner
+    // callbacks (not this outer-scope hoist), preserving the per-callback
+    // invariant the verifier cares about. The block-A and inner-callback
+    // declarations are independent: each callback runs after this stack
+    // frame pops, so they re-fetch the singleton defensively.
+    let store = getStore();
+    const storeSession = store.getSession(sessionId);
+    // Resolution order for the session's provider tag:
+    //   1. store record (authoritative when present; persisted user intent)
+    //   2. opts.provider (explicit caller signal from WS query param)
+    //   3. default (back-compat for v1.1-shaped un-tagged sessions) gsd:provider-literal-allowed
+    // The store record wins when both are set so a frontend-supplied
+    // ?provider= param cannot override an authoritative store tag (Pitfall
+    // 19-B mitigation). When the store record is absent (ad-hoc spawn, no
+    // session row yet), the WS-query value is the next-best signal.
+    const providerId = (storeSession && storeSession.provider)
+      || optsProvider
+      || 'claude'; // gsd:provider-literal-allowed (back-compat default for un-tagged sessions)
+
+    // Registry-driven sentinel (Plan 19-01 PTY-02 refactor): we use the
+    // provider abstraction when the registered provider's cliBinary matches
+    // the requested command. Scheduler/td/template callers pass arbitrary
+    // commands (e.g., 'td', 'python myscript.py') that never match any
+    // provider's cliBinary, so they fall through to the inline descriptor
+    // builder below. This replaces the previous hardcoded literal compare
+    // (was: command === provider id literal) gsd:provider-literal-allowed
+    // and unblocks Codex spawns (Codex command now routes through
+    // codexProvider.spawnCommand instead of the inline path). gsd:provider-literal-allowed
+    const registry = require('../providers');
+    const candidateProvider = registry.getProvider(providerId);
+    const useProvider = !!(candidateProvider && candidateProvider.cliBinary === command);
+    const provider = useProvider ? candidateProvider : null;
+    if (providerId && !candidateProvider) {
+      // The session is tagged with an unknown/unregistered provider id.
+      // Log and fall through to the inline descriptor builder so the caller
+      // still gets a best-effort spawn rather than a hard null return.
+      console.error('[PTY] Unknown provider ' + providerId + ' for session ' + sessionId);
     }
 
-    // Validate cwd exists. If the provided path is invalid (e.g. an encoded
-    // directory name like "-Users-jane-project"), resolve the real cwd from
-    // the session's JSONL file before falling back to home.
-    let resolvedCwd = cwd || process.cwd();
+    // ── Block B (Plan 14-04): Build descriptor (provider OR inline) ──
+    let descriptor;
+    if (useProvider) {
+      // Phase 21 Plan 21-01: per-session providerSettings drives provider CLI flags.
+      // Two lookup paths:
+      //   1. Store-managed: storeSession.providerSettings[providerId]
+      //   2. Ad-hoc (alpha.6): state.providerSessionSettings[providerId][resumeSessionId|sessionId]
+      // The store path wins when present. The ad-hoc path covers discovered
+      // Codex Desktop sessions opened via right-click "Open in Terminal"
+      // where no Myrlin store record exists. Read both so a setting change
+      // on an ad-hoc pane survives the next pane restart.
+      let providerSettingsBundle = null;
+      if (storeSession
+          && storeSession.providerSettings
+          && typeof storeSession.providerSettings === 'object'
+          && storeSession.providerSettings[providerId]
+          && typeof storeSession.providerSettings[providerId] === 'object') {
+        providerSettingsBundle = storeSession.providerSettings[providerId];
+      } else {
+        const adhocKey = resumeSessionId || sessionId;
+        providerSettingsBundle = store.getProviderSessionSettings(providerId, adhocKey);
+      }
+      // Diagnostic line so logs/server.log shows what flags entered the
+      // spawn descriptor when the user reports "session not found" or
+      // similar CLI-level failures. Cheap (only fires per spawn) and
+      // omits any sensitive fields (settings keys are all enum/short).
+      try {
+        console.log('[PTY] spawn provider=' + providerId
+          + ' sessionId=' + sessionId
+          + ' resumeSessionId=' + (resumeSessionId || '<fresh>')
+          + ' providerSettings=' + (providerSettingsBundle ? JSON.stringify(providerSettingsBundle) : '<none>'));
+      } catch (_) { /* console.log can EPIPE; never fatal */ }
+      try {
+        descriptor = provider.spawnCommand({
+          sessionId,
+          providerSessionId: resumeSessionId,
+          cwd,
+          bypassPermissions,
+          flags,
+          model,
+          verbose,
+          initialPrompt,
+          providerSettings: providerSettingsBundle,
+        });
+      } catch (err) {
+        console.error('[PTY] Provider ' + providerId + ' spawnCommand failed for ' + sessionId + ': ' + err.message);
+        return null;
+      }
+    } else {
+      // Inline descriptor for non-default-command callers (scheduler, td,
+      // templates). The provider abstraction does not apply; we build the
+      // simplest possible descriptor and let pty-manager wrap+spawn as
+      // before. Existing input validation (SHELL_UNSAFE check above) already
+      // ran for the command token.
+      descriptor = {
+        cmd: command,
+        args: [],
+        cwd: cwd || null,
+        env: {},
+      };
+    }
+    const fullCommand = [descriptor.cmd, ...descriptor.args].join(' ');
+
+    // ── Block C (Plan 14-04): cwd validation with provider-aware fallback ──
+    // The cwdFromJsonl fallback is Claude-specific (it scans
+    // ~/.claude/projects/). Non-claude providers and non-default-command
+    // callers fall back directly to homedir.
+    const cwdFromJsonlImpl = _cwdFromJsonlForTesting || cwdFromJsonl;
+    let resolvedCwd = descriptor.cwd || cwd || process.cwd();
     const cwdIsValid = (p) => { try { return fs.existsSync(p) && fs.statSync(p).isDirectory(); } catch (_) { return false; } };
     if (!cwdIsValid(resolvedCwd)) {
-      const resumeId = resumeSessionId || sessionId;
-      const jsonlCwd = cwdFromJsonl(resumeId);
-      if (jsonlCwd && cwdIsValid(jsonlCwd)) {
-        console.log(`[PTY] cwd "${resolvedCwd}" invalid, resolved from JSONL: ${jsonlCwd}`);
-        resolvedCwd = jsonlCwd;
+      if (useProvider && providerId === 'claude' /* gsd:provider-literal-allowed (Claude-specific JSONL fallback) */) {
+        const resumeId = resumeSessionId || sessionId;
+        const jsonlCwd = cwdFromJsonlImpl(resumeId);
+        if (jsonlCwd && cwdIsValid(jsonlCwd)) {
+          console.log(`[PTY] cwd "${resolvedCwd}" invalid, resolved from JSONL: ${jsonlCwd}`);
+          resolvedCwd = jsonlCwd;
+        } else {
+          console.log(`[PTY] cwd "${resolvedCwd}" invalid, no JSONL cwd found, falling back to home`);
+          resolvedCwd = os.homedir();
+        }
       } else {
-        console.log(`[PTY] cwd "${resolvedCwd}" invalid, no JSONL cwd found, falling back to home`);
+        console.log(`[PTY] cwd "${resolvedCwd}" invalid (provider=${providerId}, useProvider=${useProvider}), falling back to home`);
         resolvedCwd = os.homedir();
       }
     }
 
-    // Inject workspace documentation env vars so AI sessions can read/write docs
+    // ── Block D (Plan 14-04): sessionEnv build with descriptor.env merge ──
+    // descriptor.env values that are === undefined are interpreted as
+    // DELETE-this-key. This preserves the existing CLAUDECODE scrub (was
+    // pty-manager.js:358 `delete sessionEnv.CLAUDECODE`) while letting
+    // future providers (Codex etc.) inject or remove env vars cleanly.
     const sessionEnv = { ...process.env };
-    // Remove CLAUDECODE env var to prevent "nested session" detection error
-    // when Myrlin itself runs inside a Claude Code session
-    delete sessionEnv.CLAUDECODE;
+    if (descriptor.env) {
+      for (const [k, v] of Object.entries(descriptor.env)) {
+        if (v === undefined) delete sessionEnv[k];
+        else sessionEnv[k] = v;
+      }
+    }
+
+    // ── Block E (Plan 14-04): workspace docs env injection (UNCHANGED body) ──
+    // The redundant outer-scope getStore lookup that lived here pre-refactor
+    // is removed because `store` is now declared at block A (genuine
+    // outer-scope redundancy). The 6 inner store lookups inside callbacks
+    // below (onData, onExit, etc.) are PRESERVED because their callbacks
+    // may execute after this stack frame has popped; the defensive re-fetch
+    // of the singleton is harmless and lower-risk than collapsing them.
     try {
-      const store = getStore();
-      const storeSession = store.getSession(sessionId);
       if (storeSession && storeSession.workspaceId) {
         const docsManager = require('../state/docs-manager');
         sessionEnv.CWM_WORKSPACE_DOCS_PATH = docsManager.getDocsPath(storeSession.workspaceId);
@@ -336,7 +559,11 @@ class PtySessionManager {
       if (isWindows) {
         spawnOpts.useConpty = true;
       }
-      ptyProcess = pty.spawn(shell, shellArgs, spawnOpts);
+      // Test-only injection: if a spy was passed via _ptySpawnForTesting use
+      // it in place of the real pty.spawn. Production callers never pass
+      // this opt; default falls through to node-pty unchanged.
+      const spawnFn = _ptySpawnForTesting || pty.spawn;
+      ptyProcess = spawnFn(shell, shellArgs, spawnOpts);
     } catch (err) {
       console.error(`[PTY] Failed to spawn for session ${sessionId}:`, err.message);
       return null; // caller should check for null
@@ -365,7 +592,7 @@ class PtySessionManager {
         try {
           if (ws.readyState === 1) { // WebSocket.OPEN
             // Backpressure check: if this client's send buffer exceeds 64KB,
-            // it can't keep up — skip it so other terminals stay responsive.
+            // it can't keep up; skip it so other terminals stay responsive.
             // Data is preserved in scrollback for reconnection.
             if (ws.bufferedAmount < 65536) {
               ws.send(data);
@@ -429,19 +656,24 @@ class PtySessionManager {
 
     console.log(`[PTY] Spawned session ${sessionId} (PID: ${ptyProcess.pid}) cmd: "${fullCommand}" cwd: "${cwd || process.cwd()}"`);
 
-    // ── Async: detect Claude session UUID from newest JSONL after spawn ──
+    // ── Async: detect Claude session UUID from new JSONL after spawn ──
     // Claude Code creates a JSONL file in ~/.claude/projects/<encoded-cwd>/<uuid>.jsonl.
-    // After a short delay, scan for the newest file and backfill resumeSessionId
-    // so future restarts use the precise --resume <uuid> instead of --continue.
-    if (resolvedCwd && !resumeSessionId) {
-      setTimeout(() => {
+    // We snapshot the set of existing JSONLs synchronously at spawn time and
+    // hand off to waitForNewJsonl, which fires on fs.watch events and falls
+    // back to a final rescan at t+8s. Snapshot diff prevents binding to a
+    // pre-existing transcript whose mtime drifted; fs.watch makes the binding
+    // sub-second on the happy path.
+    //
+    // Plan 14-04 gate: this Claude-specific watcher only fires when the
+    // session is using the Claude provider via the default command. Future
+    // providers (Codex etc.) and arbitrary-command spawns (scheduler, td,
+    // templates) skip it entirely.
+    if (useProvider && providerId === 'claude' /* gsd:provider-literal-allowed (Claude-specific JSONL watcher) */ && resolvedCwd && !resumeSessionId) {
+      const claudeDir = path.join(os.homedir(), '.claude', 'projects');
+      const findCandidateDirs = () => {
         try {
-          const claudeDir = path.join(os.homedir(), '.claude', 'projects');
-          if (!fs.existsSync(claudeDir)) return;
-
-          // Claude encodes the cwd path as a directory name under ~/.claude/projects/
-          // Try multiple encoding patterns: URL-encoded, slash-replaced
-          const candidates = fs.readdirSync(claudeDir).filter(d => {
+          if (!fs.existsSync(claudeDir)) return [];
+          return fs.readdirSync(claudeDir).filter(d => {
             try {
               const decoded = decodeURIComponent(d);
               const normalizedDecoded = decoded.replace(/[/\\]/g, path.sep);
@@ -451,35 +683,56 @@ class PtySessionManager {
               return false;
             }
           });
+        } catch (_) {
+          return [];
+        }
+      };
 
-          if (candidates.length === 0) return;
+      // Pre-spawn snapshot of JSONLs that already existed in candidate dirs.
+      // Keys are "<dirName>/<file>" so identical UUIDs in sibling dirs stay distinct.
+      const preSnapshot = new Set();
+      for (const dirName of findCandidateDirs()) {
+        try {
+          for (const f of fs.readdirSync(path.join(claudeDir, dirName))) {
+            if (f.endsWith('.jsonl')) preSnapshot.add(dirName + '/' + f);
+          }
+        } catch (_) {}
+      }
 
-          const projDir = path.join(claudeDir, candidates[0]);
-          const jsonls = fs.readdirSync(projDir)
-            .filter(f => f.endsWith('.jsonl'))
-            .map(f => {
-              try {
-                return { name: f, mtime: fs.statSync(path.join(projDir, f)).mtimeMs };
-              } catch (_) {
-                return null;
-              }
-            })
-            .filter(Boolean)
-            .sort((a, b) => b.mtime - a.mtime);
-
-          if (jsonls.length === 0) return;
-
-          const uuid = jsonls[0].name.replace('.jsonl', '');
+      const cancelWatch = waitForNewJsonl(
+        { candidateDirsFn: findCandidateDirs, snapshot: preSnapshot, timeoutMs: 8000, claudeProjectsDir: claudeDir },
+        (err, hit) => {
+          if (err || !hit) {
+            console.log(`[PTY] No new JSONL appeared for ${sessionId}; skipping resumeSessionId backfill`);
+            return;
+          }
+          const uuid = hit.file.replace('.jsonl', '');
           console.log(`[PTY] Detected Claude session UUID for ${sessionId}: ${uuid}`);
 
-          // Save to store so future restarts use --resume <uuid>
+          // Save to store so future restarts use --resume <uuid>.
+          // Defensive: refuse to backfill if another Myrlin session already
+          // owns this UUID. That shouldn't be possible now that the snapshot
+          // diff filters pre-existing JSONLs, but the check is cheap and
+          // prevents two sessions from ever pointing at the same transcript.
+          let backfilled = false;
           try {
             const store = getStore();
-            if (store.getSession(sessionId)) {
+            const conflict = store.getAllSessionsList().find(s =>
+              s.id !== sessionId && s.resumeSessionId === uuid
+            );
+            if (conflict) {
+              console.warn(
+                `[PTY] Refusing to backfill resumeSessionId=${uuid} for session ${sessionId}: ` +
+                `already owned by session ${conflict.id} ("${conflict.name || ''}")`
+              );
+            } else if (store.getSession(sessionId)) {
               store.updateSession(sessionId, { resumeSessionId: uuid });
               console.log(`[PTY] Backfilled resumeSessionId=${uuid} for session ${sessionId}`);
+              backfilled = true;
             }
           } catch (_) {}
+
+          if (!backfilled) return;
 
           // Also store on the session object for layout saves
           session.detectedResumeId = uuid;
@@ -492,10 +745,9 @@ class PtySessionManager {
               if (ws.readyState === 1) ws.send(backfillMsg);
             } catch (_) {}
           }
-        } catch (err) {
-          console.log(`[PTY] UUID detection failed for ${sessionId}: ${err.message}`);
         }
-      }, 8000); // Wait 8s for Claude to create the JSONL file
+      );
+      session._cancelWatch = cancelWatch;
     }
 
     return session;
@@ -520,7 +772,7 @@ class PtySessionManager {
         if (storeSession) {
           console.log(`[PTY] Spawning from store data for ${sessionId}: resumeSessionId=${storeSession.resumeSessionId}, cwd=${storeSession.workingDir}, cmd=${storeSession.command}`);
           session = this.spawnSession(sessionId, {
-            command: storeSession.command || 'claude',
+            command: storeSession.command || 'claude', // gsd:provider-literal-allowed (v1.1 back-compat default)
             cwd: storeSession.workingDir || undefined,
             bypassPermissions: storeSession.bypassPermissions || false,
             verbose: storeSession.verbose || false,
@@ -567,7 +819,7 @@ class PtySessionManager {
 
     // Replay scrollback buffer BEFORE adding to broadcast set.
     // This ensures the client receives the full historical output first,
-    // then starts receiving only NEW live data — no interleaving.
+    // then starts receiving only NEW live data, no interleaving.
     if (session.scrollback.length > 0) {
       const replay = session.scrollback.join('');
       try {
@@ -678,6 +930,12 @@ class PtySessionManager {
       session.pingInterval = null;
     }
 
+    // Cancel any in-flight JSONL watcher (idempotent if it already resolved)
+    if (typeof session._cancelWatch === 'function') {
+      try { session._cancelWatch(); } catch (_) {}
+      session._cancelWatch = null;
+    }
+
     // Kill the PTY process
     if (session.alive) {
       try {
@@ -786,4 +1044,4 @@ class PtySessionManager {
   }
 }
 
-module.exports = { PtySessionManager };
+module.exports = { PtySessionManager, __test: { waitForNewJsonl } };

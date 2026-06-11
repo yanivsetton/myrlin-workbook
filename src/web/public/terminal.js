@@ -258,6 +258,13 @@ class TerminalPane {
     this._activitySample = '';
     this._writeRaf = null;
     this._pasteHandled = false;
+    // Plan 19-02 (PTY-04, PTY-05): per-pane provider context. Both fields are
+    // populated in mount() after the pane DOM exists. _providerId drives idle
+    // detection and Shift+Enter dispatch; defaults to the back-compat provider
+    // id (see line below) if data-provider is missing for any reason (e.g., a
+    // pane created before Phase 18-01).
+    this.paneEl = null;
+    this._providerId = 'claude'; // gsd:provider-literal-allowed (Phase 19 default before mount)
   }
 
   _log(msg) {
@@ -317,6 +324,17 @@ class TerminalPane {
 
       this.term.open(container);
       this._log('xterm opened in ' + this.containerId + ' for session ' + this.sessionId);
+
+      // Plan 19-02 (PTY-04, PTY-05): read this pane's provider tag once at
+      // mount time. data-provider is set by app.js openTerminalInPane (and by
+      // Phase 18-01 on sidebar render sites; the pane attribute is the one
+      // that matters for live behavior). Cached here because the tag does not
+      // change for the lifetime of a pane: opening a different session into
+      // the same slot tears down this TerminalPane and constructs a new one.
+      this.paneEl = container.closest('.terminal-pane');
+      this._providerId =
+        (this.paneEl && this.paneEl.dataset && this.paneEl.dataset.provider) ||
+        'claude'; // gsd:provider-literal-allowed (Phase 19 default when data-provider missing)
 
       this._status('Connecting to session...', 'blue');
 
@@ -384,10 +402,22 @@ class TerminalPane {
           return false;
         }
 
-        // Shift+Enter: send newline instead of carriage return
+        // Shift+Enter: dispatch through this pane's provider spec.
+        // Plan 19-02 (PTY-05) refactor. Previously hardcoded to '\x1b\r'
+        // which is Claude/Ink-correct but wrong for non-Ink TUIs.
+        // _getShiftEnterSequence reads window.CWMProviderSpecs and returns
+        // the provider-specific sequence (Claude -> '\x1b\r', Codex -> '\r').
+        // Defaults to '\x1b\r' if the spec map is missing so the long-
+        // standing Claude behavior is the safe fallback.
+        // preventDefault is required: returning false only stops xterm from
+        // handling the key but does NOT prevent the browser from inserting a
+        // newline into the hidden textarea, which then fires onData with \r
+        // and submits, same pattern as the Ctrl+V handler above.
         if (e.key === 'Enter' && e.shiftKey) {
+          e.preventDefault();
           if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: 'input', data: '\n' }));
+            const data = this._getShiftEnterSequence();
+            this.ws.send(JSON.stringify({ type: 'input', data }));
           }
           return false;
         }
@@ -534,6 +564,13 @@ class TerminalPane {
     if (this.spawnOpts.model) wsUrl += '&model=' + encodeURIComponent(this.spawnOpts.model);
     if (this.spawnOpts.shell) wsUrl += '&shell=' + encodeURIComponent(this.spawnOpts.shell);
     if (this.spawnOpts.newSession) wsUrl += '&newSession=true';
+    // Plan 19-01 PTY-02: forward the spawn-time provider hint so the
+    // backend's registry-driven sentinel can route to the correct provider
+    // even when the session has no store record yet. Backend validates via
+    // isSafeProviderId (a-zA-Z0-9_-, 32 char cap) in pty-server.js. When
+    // omitted, the backend falls back to the store-tagged provider or the
+    // v1.1 default.
+    if (this.spawnOpts.provider) wsUrl += '&provider=' + encodeURIComponent(this.spawnOpts.provider);
     this._log('Opening WebSocket: ' + wsUrl.substring(0, 80) + '...');
 
     // Add loading animation to the pane
@@ -720,10 +757,9 @@ class TerminalPane {
    * Type mode: textarea is writable, keyboard appears for input
    */
   _isMobile() {
-    // Use width-based check matching the CSS media query, NOT touch detection.
-    // Touch-enabled desktops (Windows laptops) have 'ontouchstart' but should
-    // NOT get mobile treatment - they have keyboards and wide screens.
-    return window.innerWidth <= 768;
+    // Enable touch scroll/type modes for any device with touch capability,
+    // including tablets (not just narrow screens).
+    return ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
   }
 
   /**
@@ -874,6 +910,9 @@ class TerminalPane {
       }
 
       if (isScrolling) {
+        // Prevent default browser scroll (e.g. pull-to-refresh on Chrome mobile/tablet)
+        if (e.cancelable) e.preventDefault();
+
         // Scroll via xterm.js API so ydisp stays in sync (prevents snap-back on output)
         scrollByPixels(deltaY);
         // Track velocity for momentum (smoothed exponential average)
@@ -908,11 +947,12 @@ class TerminalPane {
     };
 
     // Use CAPTURE phase to intercept before xterm.js gets the events.
-    // Non-passive so we can prevent xterm from seeing the events in scroll mode.
-    container.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
-    container.addEventListener('touchmove', onTouchMove, { capture: true, passive: true });
-    container.addEventListener('touchend', onTouchEnd, { capture: true, passive: true });
-    container.addEventListener('touchcancel', onTouchEnd, { capture: true, passive: true });
+    // Non-passive so we can prevent xterm from seeing the events in scroll mode
+    // AND prevent browser pull-to-refresh (overscroll) on mobile/tablet.
+    container.addEventListener('touchstart', onTouchStart, { capture: true, passive: false });
+    container.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
+    container.addEventListener('touchend', onTouchEnd, { capture: true, passive: false });
+    container.addEventListener('touchcancel', onTouchEnd, { capture: true, passive: false });
 
     // Store cleanup function for dispose()
     this._touchScrollCleanup = () => {
@@ -1190,9 +1230,13 @@ class TerminalPane {
 
     const lineText = line.translateToString(true).trim();
 
-    // Claude Code prompt patterns: ends with ❯, $, or >
-    // Also match "Human:" which appears in Claude's conversation UI
-    if (/[❯$>]\s*$/.test(lineText) || /^(Human:|Type.*message)/.test(lineText)) {
+    // Plan 19-02 (PTY-04): dispatch idle detection through the active pane's
+    // provider spec. Replaces a hardcoded Claude regex with a per-pane lookup
+    // so a Codex pane fires idle only on Codex prompts (`codex>`) and a Claude
+    // pane fires only on Claude prompts (`❯`, `Human:`, etc.). The spec map
+    // is populated at boot by app.js fetchProviderSpecs(); _isIdleLineForProvider
+    // falls back to the original Claude regex if the map is missing.
+    if (TerminalPane._isIdleLineForProvider(this._providerId, lineText)) {
       this._isWorking = false;
 
       // Update activity to idle when prompt is detected
@@ -1320,6 +1364,69 @@ class TerminalPane {
         }
       }
     }
+  }
+
+  /**
+   * Plan 19-02 (PTY-05): resolve the Shift+Enter byte sequence for this
+   * pane's provider.
+   *
+   * Reads window.CWMProviderSpecs[providerId].shiftEnter. Claude returns
+   * '\x1b\r' (Ink-correct: ESC+CR is "newline in input"); Codex returns
+   * '\r' (plain CR; Codex CLI is Rust-based and does not need Ink's
+   * workaround).
+   *
+   * Defensive fallback to '\x1b\r' (Claude's value) so the long-standing
+   * behavior is preserved when the spec map is missing (e.g., boot race
+   * condition or /api/providers unreachable on first paint).
+   *
+   * Instance method (not static) because it consults this._providerId
+   * cached at mount time.
+   *
+   * @returns {string} The byte sequence to send for Shift+Enter.
+   */
+  _getShiftEnterSequence() {
+    const specs = (typeof window !== 'undefined' && window.CWMProviderSpecs) || null;
+    const spec = (specs && specs[this._providerId]) ||
+      (specs && specs.claude) || // gsd:provider-literal-allowed (Phase 19 fallback)
+      null;
+    if (spec && typeof spec.shiftEnter === 'string') return spec.shiftEnter;
+    // Defensive default: Claude's Ink-correct ESC+CR. Preserves pre-19-02
+    // behavior when the spec map is unavailable.
+    return '\x1b\r';
+  }
+
+  /**
+   * Plan 19-02 (PTY-04): dispatch idle detection through a provider spec.
+   *
+   * Reads window.CWMProviderSpecs (built at boot by app.js fetchProviderSpecs)
+   * and runs the active provider's idle regex array against the given line.
+   * Defensive fallback: if the spec map is missing or the provider has no
+   * idleRegexes, fall back to the original Claude regex pair so existing
+   * Claude flows keep working even when /api/providers is unreachable or
+   * provider-specs.js failed to load.
+   *
+   * Static so it can be exercised by test/idle-signal-dispatch.test.js
+   * without constructing an xterm.js instance.
+   *
+   * @param {string} providerId - The pane's provider id from data-provider.
+   * @param {string} lineText - The trimmed cursor-line text from the buffer.
+   * @returns {boolean} True when the line looks like an idle prompt for the provider.
+   */
+  static _isIdleLineForProvider(providerId, lineText) {
+    const specs = (typeof window !== 'undefined' && window.CWMProviderSpecs) || null;
+    const spec = (specs && specs[providerId]) ||
+      (specs && specs.claude) || // gsd:provider-literal-allowed (Phase 19 fallback to Claude spec)
+      null;
+    if (spec && Array.isArray(spec.idleRegexes)) {
+      for (const re of spec.idleRegexes) {
+        if (re && typeof re.test === 'function' && re.test(lineText)) return true;
+      }
+      return false;
+    }
+    // Spec map missing entirely: fall back to the original Claude regex pair
+    // so panes created before the spec map loads (race condition) still get
+    // idle detection. Mirror of src/providers/claude/index.js isIdleSignal.
+    return /[❯$>]\s*$/.test(lineText) || /^(Human:|Type.*message)/.test(lineText);
   }
 
   dispose() {

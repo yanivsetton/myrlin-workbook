@@ -84,6 +84,25 @@
   --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', monospace;
 
+  /* ─── Provider accent tokens ──────────────────────────────────
+     Per-provider visual identity, layered on top of the Catppuccin
+     palette tokens above. Every theme overrides --mauve, --green,
+     --blue (etc.), so these provider accents inherit the theme's
+     hue automatically; no per-theme override is required.
+
+     The 6%-opacity tint variants use color-mix so the tint hue is
+     theme-derived (mixes with the theme's transparent slot) rather
+     than hardcoded rgba. Pitfall 7 forbids hardcoded rgba here.
+
+     Gemini is reserved for v1.3; the token exists so future CSS
+     selectors do not need a theme cascade rewrite when wired. */
+  --provider-claude-accent: var(--mauve);
+  --provider-codex-accent:  var(--green);
+  --provider-gemini-accent: var(--blue);
+  --provider-claude-tint:   color-mix(in srgb, var(--mauve) 10%, transparent);
+  --provider-codex-tint:    color-mix(in srgb, var(--green) 10%, transparent);
+  --provider-gemini-tint:   color-mix(in srgb, var(--blue) 10%, transparent);
+
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
@@ -1364,6 +1383,10 @@ textarea.input {
   color: var(--mauve) !important;
 }
 
+.vkb-toggle-btn .vkb-slash { display: none; }
+.vkb-toggle-btn.active { color: var(--mauve) !important; }
+.vkb-toggle-btn.active .vkb-slash { display: inline; }
+
 
 /* ─── Main Content ──────────────────────────────────────────── */
 
@@ -2027,6 +2050,68 @@ textarea.input {
   padding: 8px 0 12px;
   flex: 1;
   min-height: 0;
+}
+
+/* alpha.9: left-side category rail. Builds from the settingsRegistry's
+   `category` field. Clicking an item smooth-scrolls the body to the
+   matching section; a scroll-spy keeps the active item highlighted as
+   the user scrolls naturally. Theme-safe via existing tokens. */
+.settings-content {
+  display: grid;
+  grid-template-columns: 152px 1fr;
+  gap: 0;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.settings-nav {
+  border-right: 1px solid var(--surface-2);
+  padding: 8px 6px 12px;
+  overflow-y: auto;
+  background: color-mix(in srgb, var(--bg-secondary) 50%, transparent);
+}
+.settings-nav-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px 10px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  background: transparent;
+  border: 0;
+  font-size: 12px;
+  font-family: inherit;
+  color: var(--text-muted);
+  cursor: pointer;
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+  transition: background 150ms ease, color 150ms ease, opacity 150ms ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.settings-nav-item:hover {
+  background: var(--surface-1);
+  color: var(--text-base);
+}
+.settings-nav-item.is-active {
+  background: color-mix(in srgb, var(--mauve) 18%, var(--surface-1));
+  color: var(--text-base);
+  font-weight: 500;
+  border-left: 2px solid var(--mauve);
+  padding-left: 8px; /* compensate for the 2px border so text doesn't jump */
+}
+.settings-nav-item.is-dimmed {
+  opacity: 0.35;
+  pointer-events: none;
+}
+/* When the rail is empty (no categories yet), collapse the column to
+   keep the body full-width during loading. */
+.settings-nav:empty {
+  display: none;
+}
+.settings-content:has(.settings-nav:empty) {
+  grid-template-columns: 1fr;
 }
 
 .settings-category {
@@ -3228,6 +3313,12 @@ textarea.input {
   display: none;
 }
 
+/* During a drag, let elementFromPoint fall through to drop targets behind
+   the backdrop (otherwise the touch polyfill can't hit terminal panes). */
+body.cwm-dragging .sidebar-backdrop {
+  pointer-events: none;
+}
+
 
 /* ─── Workspace color picker in modal ───────────────────────── */
 
@@ -4314,6 +4405,19 @@ textarea.input {
   color: var(--red);
 }
 
+.doc-pin-btn {
+  opacity: 0.4;
+  transition: opacity 0.15s;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.doc-pin-btn:hover,
+.doc-pin-btn.pinned {
+  opacity: 1;
+  color: var(--mauve);
+}
+
 /* Roadmap items */
 .roadmap-status-dot {
   background: none;
@@ -5032,6 +5136,15 @@ textarea.input {
 @media (prefers-reduced-motion: reduce) {
   .terminal-pane-mic.mic-active { animation: none; }
 }
+.pane-pin-count {
+  font-size: 10px;
+  background: var(--mauve);
+  color: var(--base);
+  border-radius: 8px;
+  padding: 0 4px;
+  margin-left: 2px;
+  font-weight: 600;
+}
 /* Voice interim transcript overlay - shown at bottom of terminal pane during recording */
 .voice-interim-overlay {
   position: absolute;
@@ -5090,9 +5203,40 @@ textarea.input {
   background: rgba(203, 166, 247, 0.05);
 }
 
+/* ─── Pane View Container, Badge, Back Button ──────────── */
+.pane-view-container {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--base);
+}
+
+.pane-view-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  background: var(--surface1);
+  color: var(--subtext0);
+  border-radius: 4px;
+  font-weight: 600;
+  margin-right: 4px;
+}
+
+.pane-view-back {
+  opacity: 0.6;
+}
+
+.pane-view-back:hover {
+  opacity: 1;
+}
+
 /* Terminal pane drag-to-reposition */
 .terminal-pane-header {
   cursor: grab;
+  /* Touch: let DragDropTouch polyfill do long-press-to-drag without the
+     browser claiming the gesture for scroll/zoom on the underlying terminal. */
+  touch-action: none;
 }
 .terminal-pane-empty .terminal-pane-header {
   cursor: default;
@@ -5146,6 +5290,67 @@ html.pane-colors-enabled .terminal-pane:not(.terminal-pane-empty)[data-slot="5"]
 }
 html:not(.pane-colors-enabled) .pane-color-pip {
   display: none;
+}
+
+/* ─── Sidebar Session Instance Indicator ───────────────── */
+.instance-indicator-row {
+  display: inline-flex;
+  gap: 0;                /* per-pip 2px padding provides spacing */
+  margin-left: 4px;
+  flex-shrink: 0;
+}
+.instance-indicator {
+  padding: 2px;          /* invisible 2px hit-area extension; also growth room */
+  cursor: pointer;
+  display: inline-block;
+  line-height: 0;
+  flex-shrink: 0;
+}
+.instance-indicator-square {
+  width: 10px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--c-outer);
+  position: relative;
+  overflow: hidden;
+  display: inline-block;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+  transform-origin: center center;
+}
+.instance-indicator:hover .instance-indicator-square {
+  transform: scale(1.1);
+}
+/* Hover ring around the visible square — disabled for now.
+.instance-indicator:hover .instance-indicator-square {
+  box-shadow: 0 0 0 1.5px var(--c-outer);
+}
+*/
+.instance-indicator-inner {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 7px;
+  background: var(--c-inner);
+  border-top: 1px solid #000;
+  box-sizing: border-box;
+}
+html:not(.pane-colors-enabled) .instance-indicator-row {
+  display: none;
+}
+
+/* Pane pulse — short flash when navigating from a sidebar pip */
+@keyframes pane-nav-pulse {
+  0%   { background-color: rgba(205, 214, 244, 0.05); box-shadow: inset 0 0 0 3px var(--text), 0 0 16px rgba(205, 214, 244, 0.4); }
+  100% { background-color: transparent; box-shadow: inset 0 0 0 0 transparent, 0 0 0 transparent; }
+}
+.pane-nav-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+  animation: pane-nav-pulse 700ms ease-out forwards;
 }
 
 /* ─── Tri-State Dots (Worktree Tasks) ─────────────────── */
@@ -5211,6 +5416,13 @@ html.activity-indicators-disabled .terminal-pane-activity {
   z-index: 10;
   background: transparent;
   transition: background 0.15s ease;
+  touch-action: none;
+}
+/* Wider invisible hit area for touch — visual stays at the handle's own width. */
+.terminal-resize-handle::before {
+  content: "";
+  position: absolute;
+  inset: -8px 0;
 }
 .terminal-resize-col {
   top: 0;
@@ -5218,12 +5430,14 @@ html.activity-indicators-disabled .terminal-pane-activity {
   height: 100%;
   cursor: col-resize;
 }
+.terminal-resize-col::before { inset: 0 -8px; }
 .terminal-resize-row {
   left: 0;
   width: 100%;
   height: 6px;
   cursor: row-resize;
 }
+.terminal-resize-row::before { inset: -8px 0; }
 .terminal-resize-handle:hover {
   background: rgba(203, 166, 247, 0.4);
 }
@@ -5389,6 +5603,23 @@ html.activity-indicators-disabled .terminal-pane-activity {
   white-space: nowrap;
   transition: all var(--transition-fast);
   position: relative;
+  /* Touch: let DragDropTouch polyfill handle long-press-to-drag without the
+     browser claiming the gesture for the scrollable tab strip.
+  */
+  touch-action: none;
+}
+
+.terminal-group-tab::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 2px;
+  transform: translateX(-50%);
+  width: 85%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--tab-color);
+  pointer-events: none;
 }
 
 .terminal-group-tab:hover {
@@ -5405,12 +5636,16 @@ html.activity-indicators-disabled .terminal-pane-activity {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--green);
+  background: var(--tab-color);
   flex-shrink: 0;
 }
 
 .terminal-group-tab-dot.inactive {
-  background: var(--surface2);
+  opacity: 0.4;
+}
+
+.terminal-group-tab-name {
+  color: var(--tab-color);
 }
 
 .terminal-group-tab-count {
@@ -6322,6 +6557,20 @@ html.activity-indicators-disabled .terminal-pane-activity {
   flex: 1;
   overflow-y: auto;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* td panel needs its toolbar fixed at top, list scrolls below */
+#tasks-td-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+#tasks-td-panel .tasks-td-toolbar { flex-shrink: 0; }
+#tasks-td-panel .tasks-td-group-header,
+#tasks-td-panel .tasks-td-row,
+#tasks-td-panel .tasks-placeholder {
+  flex-shrink: 0;
 }
 
 /* ── Placeholder / empty states ──────────────────────── */
@@ -6394,6 +6643,40 @@ html.activity-indicators-disabled .terminal-pane-activity {
 .td-priority-badge.priority-p1 { background: var(--peach);  color: var(--base); }
 .td-priority-badge.priority-p2 { background: var(--yellow); color: var(--base); }
 .td-priority-badge.priority-p3 { background: var(--surface2); color: var(--text); }
+
+/* ── td panel project switcher toolbar ───────────────── */
+.tasks-td-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--surface1);
+  background: var(--mantle);
+  flex-shrink: 0;
+}
+.tasks-td-toolbar-label {
+  font-size: 11px;
+  color: var(--subtext0);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tasks-td-project-select {
+  flex: 1;
+  font-size: 12px;
+  background: var(--surface0);
+  color: var(--text);
+  border: 1px solid var(--surface2);
+  border-radius: 4px;
+  padding: 2px 6px;
+  min-width: 0;
+  cursor: pointer;
+}
+.tasks-td-project-select:focus { outline: none; border-color: var(--mauve); }
+.tasks-td-refresh {
+  font-size: 14px;
+  padding: 2px 6px;
+  flex-shrink: 0;
+}
 
 /* ─── New Task Dialog form elements ──────────────────── */
 .form-group {
@@ -10774,4 +11057,498 @@ time, .timestamp, .duration {
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   background: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
+}
+
+/* ─── Schedule clock button ────────────────────────────── */
+/* Floating bottom-right of terminal pane, immediately to the left of the upload button. */
+.terminal-pane-schedule {
+  position: absolute; bottom: 12px; right: 52px; z-index: 5;
+  width: 32px; height: 32px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--surface0); border: 1px solid var(--surface1);
+  border-radius: 8px; color: var(--subtext0); cursor: pointer;
+  opacity: 0; transition: opacity 0.15s, background 0.15s;
+}
+.terminal-pane:not(.terminal-pane-empty):hover .terminal-pane-schedule,
+.terminal-pane-schedule:focus-visible { opacity: 0.7; }
+.terminal-pane-schedule:hover { opacity: 1 !important; background: var(--surface1); color: var(--text); }
+.terminal-pane-schedule .pane-schedule-count {
+  position: absolute; top: -2px; right: -2px;
+  min-width: 14px; height: 14px; padding: 0 3px;
+  background: var(--mauve); color: var(--base);
+  border-radius: 7px; font-size: 9px; font-weight: 600;
+  display: flex; align-items: center; justify-content: center;
+  pointer-events: none;
+}
+/* On mobile, keep the schedule button visible (unlike upload which uses the toolbar). */
+
+/* ─── Schedule popover ─────────────────────────────────── */
+.schedule-popover {
+  position: absolute;
+  z-index: 10004;
+  width: 360px; max-width: calc(100vw - 16px);
+  background: var(--surface0);
+  border: 1px solid var(--surface1);
+  border-radius: var(--radius-md);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  font-family: var(--font-sans, "Plus Jakarta Sans"), sans-serif;
+  font-size: 13px;
+  color: var(--text);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.schedule-popover-tabs {
+  display: flex; border-bottom: 1px solid var(--surface1);
+  background: var(--mantle);
+}
+.schedule-popover-tab {
+  flex: 1; padding: 8px 12px; text-align: center;
+  background: transparent; border: 0; color: var(--subtext0);
+  cursor: pointer; font-size: 12px; font-weight: 600;
+  transition: background 150ms, color 150ms;
+}
+.schedule-popover-tab:hover { background: var(--surface1); color: var(--text); }
+.schedule-popover-tab.active {
+  color: var(--mauve);
+  box-shadow: inset 0 -2px 0 var(--mauve);
+}
+.schedule-popover-body {
+  padding: 12px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+/* ─── Schedule popover form (Task 7) ──────────────────── */
+.schedule-form { display: flex; flex-direction: column; gap: 8px; }
+.schedule-form label { font-size: 11px; color: var(--subtext1); }
+/* Stack a wrapping label's caption above its input with a small gap so the
+   focus-state border does not crowd the label text. */
+.schedule-form > label:not(.row) { display: flex; flex-direction: column; gap: 6px; }
+/* Radio labels inside .row need the same in-label gap that the Repeat
+   checkbox label gets from its parent .row's flex gap. */
+.schedule-form .row label { display: inline-flex; align-items: center; gap: 6px; }
+.schedule-form input[type="text"],
+.schedule-form input[type="number"],
+.schedule-form input[type="date"],
+.schedule-form input[type="time"],
+.schedule-form input[type="datetime-local"],
+.schedule-form select {
+  width: 100%; padding: 6px 8px;
+  background: var(--base); color: var(--text);
+  border: 1px solid var(--surface1); border-radius: var(--radius-sm);
+  font: inherit;
+}
+.schedule-form .row { display: flex; gap: 6px; align-items: center; }
+.schedule-form .row > * { flex: 0 0 auto; }
+.schedule-form .row .num { width: 64px; }
+.schedule-form .row .unit { width: 80px; }
+.schedule-form .row .date { width: 140px; }
+.schedule-form .row .time { width: 100px; }
+.schedule-form .actions {
+  display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px;
+}
+
+/* ─── Schedule list rows ──────────────────────────────── */
+.schedule-list { margin-top: 12px; border-top: 1px solid var(--surface1); padding-top: 8px; }
+.schedule-list-header {
+  font-size: 11px; color: var(--subtext0); text-transform: uppercase;
+  letter-spacing: 0.05em; margin-bottom: 4px;
+}
+.schedule-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 4px; border-radius: var(--radius-sm);
+}
+.schedule-row:hover { background: var(--surface1); }
+.schedule-row .glyph { width: 14px; text-align: center; opacity: 0.8; }
+.schedule-row .label { flex: 1; font-family: var(--font-mono, "JetBrains Mono"), monospace; font-size: 12px; }
+.schedule-row .when { color: var(--subtext0); font-size: 11px; }
+.schedule-row .trash {
+  background: transparent; border: 0; color: var(--subtext0);
+  cursor: pointer; padding: 2px 4px; border-radius: 4px;
+}
+.schedule-row .trash:hover { color: var(--red); background: var(--surface2); }
+.schedule-empty { color: var(--subtext0); font-size: 12px; padding: 8px 0; text-align: center; }
+
+/* ─── Schedule indicators (sidebar + pane title) ───────── */
+.session-schedule-clock,
+.pane-title-clock {
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--mauve);
+  vertical-align: middle;
+}
+/* Sidebar icon is prepended (icon → text), so margin sits on the right. */
+.session-schedule-clock { margin-right: 6px; }
+/* Pane-title icon sits inside the title span after the text. */
+.pane-title-clock { margin-left: 6px; opacity: 0.85; }
+
+/* ─── Provider accents (Phase 18 foundation) ──────────────────────
+   Selectors target [data-provider] attributes rendered by app.js on
+   the matching DOM nodes. All values reference theme-derived tokens
+   (--provider-{id}-accent / --provider-{id}-tint at :root) so accents
+   cascade through every Catppuccin theme without per-theme code.
+
+   The terminal-pane background uses a 24px-tall linear gradient that
+   fades to transparent before reaching the xterm canvas; the xterm
+   canvas paints over the pane background, so text contrast is never
+   reduced by the tint (Pitfall F mitigation). */
+/* Per-design 2026-05-11: pane-provider visual treatment bumped to be
+   noticeable at-a-glance for mixed-provider grids. Combines a 3px solid
+   accent strip at top (was 1px), a deeper top-fade tint (was 24px), and
+   a 2px bottom accent. Whole-pane subtle background tint via color-mix
+   (12% saturation) sits BEHIND the xterm canvas; xterm paints opaque
+   over its own area so text contrast is never reduced (Pitfall F). */
+.terminal-pane[data-provider="claude"]:not(.terminal-pane-empty) {
+  border-top: 4px solid var(--provider-claude-accent);
+  border-bottom: 2px solid var(--provider-claude-accent);
+  background:
+    linear-gradient(180deg, var(--provider-claude-tint) 0, transparent 64px),
+    color-mix(in srgb, var(--mauve) 8%, var(--bg-primary));
+}
+.terminal-pane[data-provider="codex"]:not(.terminal-pane-empty) {
+  border-top: 4px solid var(--provider-codex-accent);
+  border-bottom: 2px solid var(--provider-codex-accent);
+  background:
+    linear-gradient(180deg, var(--provider-codex-tint) 0, transparent 64px),
+    color-mix(in srgb, var(--green) 8%, var(--bg-primary));
+}
+
+/* alpha.7 follow-up: per-provider stripes on the workspace sidebar
+   session items only. User asked to drop the per-provider markers from
+   the Discovered Projects section (project accordions and their session
+   items) — that section already conveys provider via tab filtering, so
+   the stripes there were noise. Theme-safe via --provider-*-accent. */
+.ws-session-item[data-provider="claude"] {
+  box-shadow: inset 3px 0 0 var(--provider-claude-accent);
+  padding-left: 11px;
+}
+.ws-session-item[data-provider="codex"] {
+  box-shadow: inset 3px 0 0 var(--provider-codex-accent);
+  padding-left: 11px;
+}
+
+/* Codex pane bottom status strip (Plan 22-01). Absolute-positioned along
+   the bottom edge of any Codex pane. Hidden on Claude panes (only
+   inserted into the DOM when data-provider="codex"). Chips are clickable
+   and open the matching submenu from _buildCodexPaneMenu. */
+.terminal-pane[data-provider="codex"]:not(.terminal-pane-empty) {
+  padding-bottom: 28px; /* room for the strip */
+}
+.codex-pane-status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  background: color-mix(in srgb, var(--bg-secondary) 92%, var(--green));
+  border-top: 1px solid color-mix(in srgb, var(--green) 30%, transparent);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  z-index: 5;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.codex-pane-status::-webkit-scrollbar { display: none; }
+.codex-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: var(--surface-1);
+  border: 1px solid color-mix(in srgb, var(--green) 25%, transparent);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.codex-status-chip:hover {
+  background: color-mix(in srgb, var(--green) 12%, var(--surface-1));
+  border-color: var(--green);
+}
+.codex-status-chip-label {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+.codex-status-chip-value { color: var(--text-base); }
+.codex-status-chip-value.is-default {
+  color: var(--text-muted);
+  font-style: italic;
+}
+.codex-status-chip-bypass {
+  background: color-mix(in srgb, var(--red) 18%, var(--surface-1));
+  border-color: var(--red);
+  color: var(--red);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+.codex-status-chip-bypass:hover {
+  background: color-mix(in srgb, var(--red) 28%, var(--surface-1));
+}
+
+/* Pane header provider label pill (Plan 22-02). Hidden via [hidden]
+   when the pane is empty. Sits left of the title; uses --surface-2 for
+   the background and the matching --provider-*-accent for the dot. */
+.pane-provider-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  margin-right: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+.pane-provider-pill[data-provider="claude"]::before,
+.pane-provider-pill[data-provider="codex"]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.pane-provider-pill[data-provider="claude"]::before {
+  background: var(--provider-claude-accent);
+}
+.pane-provider-pill[data-provider="codex"]::before {
+  background: var(--provider-codex-accent);
+}
+
+/* Plan 22-05: workspace group UX.
+   Each grouped workspace row carries data-group-id + --ws-group-color
+   (set inline from the group's stored color). The left-edge stripe and
+   the chip's background are both driven by that custom property so a
+   color change propagates without a re-render.
+   The × remove button hides when not hovered to keep the chip clean. */
+.workspace-item[data-group-id] {
+  box-shadow: inset 4px 0 0 var(--ws-group-color, var(--surface-2));
+}
+.ws-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ws-group-color, var(--surface-1)) 18%, var(--surface-1));
+  border: 1px solid color-mix(in srgb, var(--ws-group-color, transparent) 40%, transparent);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+  max-width: 110px;
+}
+.ws-group-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 80px;
+}
+.ws-group-chip-remove {
+  background: transparent;
+  border: 0;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  font-size: 13px;
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+.ws-group-chip:hover .ws-group-chip-remove {
+  opacity: 1;
+}
+.ws-group-chip-remove:hover {
+  color: var(--red);
+}
+
+
+/* ─── Cost disclosure + search provider accent (Phase 18-04) ──────
+   Three render surfaces consume the :root provider tokens from
+   Plan 18-01:
+
+   1. .session-badge-cost-na — the em-dash badge rendered in place of
+      a $-value when a session's provider does not support cost
+      tracking (Codex today). The dashed border + tertiary color
+      signal a deliberate "not tracked" state; cursor:help cues the
+      native tooltip from the title attribute.
+
+   2. .cost-cell-na — the cost-table column mirror of the badge,
+      same semantics applied to the Costs dashboard sessions table.
+
+   3. .search-result-provider — the uppercase chip rendered inside
+      every search-result header. Color is driven by the parent
+      .search-result[data-provider="..."] selector so every theme
+      cascades the right accent through the provider token layer. */
+.session-badge-cost-na {
+  background: transparent;
+  color: var(--subtext0);
+  border: 1px dashed var(--surface2);
+  cursor: help;
+}
+
+.cost-cell-na {
+  color: var(--subtext0);
+  cursor: help;
+  font-style: italic;
+}
+
+.search-result-provider {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  background: transparent;
+  /* Default color: tertiary text so an unknown-provider chip is still
+     legible without depending on a per-provider selector below. */
+  color: var(--subtext0);
+}
+
+.search-result[data-provider="claude"] .search-result-provider {
+  color: var(--provider-claude-accent);
+}
+
+.search-result[data-provider="codex"] .search-result-provider {
+  color: var(--provider-codex-accent);
+}
+
+.search-result[data-provider="gemini"] .search-result-provider {
+  color: var(--provider-gemini-accent);
+}
+
+/* ─── Sidebar provider tab strip (Phase 18-02) ────────────────────
+   Tab strip rendered above #sidebar-projects-header by
+   renderProviderTabs(). Each tab carries data-provider and the active
+   tab takes a 2px bottom border in its provider's accent colour
+   (--provider-{id}-accent). The "all" tab uses --accent so it tracks
+   the theme's neutral accent. The badge bubble holds the session
+   count for that provider, updated in-place by _patchProviderTabBadges
+   on SSE events so scroll position is preserved (Pitfall B). */
+.sidebar-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 6px 8px 4px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.sidebar-tabs:empty {
+  /* When the tab strip is empty (initial paint, before loadProviders
+     resolves), collapse to zero height so there is no visual gap
+     between the view-toggle and the projects header. */
+  display: none;
+}
+.sidebar-tab {
+  flex: 0 1 auto;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: var(--font-sans);
+  color: var(--text-tertiary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast);
+}
+.sidebar-tab:hover {
+  color: var(--text-secondary);
+}
+.sidebar-tab.active {
+  color: var(--text-primary);
+}
+.sidebar-tab.active[data-provider="claude"] {
+  border-bottom-color: var(--provider-claude-accent);
+}
+.sidebar-tab.active[data-provider="codex"] {
+  border-bottom-color: var(--provider-codex-accent);
+}
+.sidebar-tab.active[data-provider="gemini"] {
+  border-bottom-color: var(--provider-gemini-accent);
+}
+.sidebar-tab.active[data-provider="all"] {
+  border-bottom-color: var(--accent, var(--mauve));
+}
+.sidebar-tab-badge {
+  display: inline-block;
+  min-width: 16px;
+  padding: 0 4px;
+  margin-left: 6px;
+  font-size: 10px;
+  color: var(--text-tertiary);
+  background: var(--surface0);
+  border-radius: 8px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ─── Settings Providers section (Phase 18-03) ────────────────────
+   One tile per registered provider in the Settings overlay. Accent
+   swatch is a 10x28 stripe coloured per data-provider attribute via
+   the :root provider tokens from Plan 18-01 so every Catppuccin
+   theme inherits the correct accent automatically. */
+.settings-providers-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  background: var(--surface0);
+  border: 1px solid var(--surface1);
+  border-radius: var(--radius-md, 8px);
+  margin-bottom: 8px;
+}
+.settings-providers-tile:last-child {
+  margin-bottom: 0;
+}
+.settings-providers-swatch {
+  width: 10px;
+  height: 28px;
+  border-radius: 2px;
+  background: var(--overlay0);
+  flex-shrink: 0;
+}
+.settings-providers-tile[data-provider="claude"] .settings-providers-swatch {
+  background: var(--provider-claude-accent);
+}
+.settings-providers-tile[data-provider="codex"] .settings-providers-swatch {
+  background: var(--provider-codex-accent);
+}
+.settings-providers-tile[data-provider="gemini"] .settings-providers-swatch {
+  background: var(--provider-gemini-accent);
+}
+.settings-providers-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.settings-providers-name {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+.settings-providers-status {
+  font-size: 11px;
+  color: var(--subtext0);
+  margin-top: 2px;
+}
+.settings-providers-status[data-available="false"] {
+  color: var(--peach);
+}
+.settings-providers-install-hint {
+  font-size: 11px;
+  color: var(--subtext0);
+  margin-top: 4px;
+  font-family: var(--font-mono, monospace);
+  user-select: text;
+  word-break: break-all;
 }
