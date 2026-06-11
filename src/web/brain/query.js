@@ -213,7 +213,7 @@ async function answerQuestion(question) {
   const contextBlock = buildContextBlock(candidates);
 
   const systemPrompt = [
-    'You are the Genly project brain, answering questions grounded in claude-mem observations.',
+    'You are the project brain, answering questions grounded in claude-mem observations.',
     'Answer the user question using ONLY the context provided.',
     'Cite specific observations as [observation#123] or summaries as [summary#45] where relevant.',
     'If the context does not cover the question, say so plainly — do not invent.',

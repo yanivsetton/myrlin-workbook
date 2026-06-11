@@ -1,7 +1,7 @@
 <p align="center">
-  <img src="docs/images/logo-animated.svg" alt="Myrlin's Workbook" width="250">
+  <img src="docs/images/logo-animated.svg" alt="Workbook" width="250">
 </p>
-<h1 align="center">Myrlin's Workbook</h1>
+<h1 align="center">Workbook</h1>
 <p align="center">
   <a href="https://www.npmjs.com/package/myrlin-workbook"><img src="https://img.shields.io/npm/v/myrlin-workbook.svg?style=flat-square" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/myrlin-workbook"><img src="https://img.shields.io/npm/dm/myrlin-workbook.svg?style=flat-square" alt="npm downloads"></a>
@@ -87,13 +87,13 @@ On startup, the console prints a clickable URL with a one-time token (e.g., `htt
 
 I use Claude Code daily and had a growing list of pet peeves. Can't name sessions, so `/resume` is just picking from a list of IDs. No shift+enter for multiline. If you have a few sessions going at once, the terminal window juggling gets old fast. PC restarts and you have to reopen everything from scratch. No idea what you're spending.
 
-Got fed up and built something for it. Myrlin scans `~/.claude/projects/`, finds every session you've ever run, and you organize them into projects with embedded terminals, docs, and cost tracking. Everything runs locally, no cloud, no telemetry.
+Got fed up and built something for it. Workbook scans `~/.claude/projects/`, finds every session you've ever run, and you organize them into projects with embedded terminals, docs, and cost tracking. Everything runs locally, no cloud, no telemetry.
 
 ### Compared to other tools
 
-There are good tools in this space. I tried them. Here's where Myrlin fits:
+There are good tools in this space. I tried them. Here's where Workbook fits:
 
-| Feature | Myrlin | [ClaudeCodeUI](https://github.com/siteboon/claudecodeui) | [Opcode](https://github.com/winfunc/opcode) | [Claude Squad](https://github.com/smtg-ai/claude-squad) |
+| Feature | Workbook | [ClaudeCodeUI](https://github.com/siteboon/claudecodeui) | [Opcode](https://github.com/winfunc/opcode) | [Claude Squad](https://github.com/smtg-ai/claude-squad) |
 |---------|--------|-------------|--------|-------------|
 | Cost tracking | Yes | No | Yes | No |
 | Costs dashboard | Yes | No | Yes | No |
@@ -115,7 +115,7 @@ There are good tools in this space. I tried them. Here's where Myrlin fits:
 | npx install | Yes | Yes | No | No |
 | Build step required | None | Vite | Tauri | None |
 
-**What those tools do better:** ClaudeCodeUI has a file explorer and multi-agent support. Opcode is a polished desktop app with 20k stars. Claude Squad supports 5+ AI tools. Myrlin is project-first with cost tracking and per-project docs. Different approach to the same problem.
+**What those tools do better:** ClaudeCodeUI has a file explorer and multi-agent support. Opcode is a polished desktop app with 20k stars. Claude Squad supports 5+ AI tools. Workbook is project-first with cost tracking and per-project docs. Different approach to the same problem.
 
 ---
 
@@ -136,11 +136,11 @@ Per-session and per-workspace cost breakdown. Parses Claude's JSONL usage data, 
 
 ![Project dashboard with sessions grouped by focus](docs/images/hero-dashboard.png)
 
-Myrlin uses a 3-level organizational hierarchy:
+Workbook uses a 3-level organizational hierarchy:
 
 ```
 Category ("Side Projects", "Work")     -- optional top-level grouping
-  Project ("Myrlin Workbook")          -- the codebase / main container
+  Project ("Workbook")          -- the codebase / main container
     Focus ("UI Polish", "Backend")     -- sub-groups within a project
       Sessions                         -- Claude Code conversations
 ```
@@ -178,7 +178,7 @@ Category ("Side Projects", "Work")     -- optional top-level grouping
 
 ### td Integration (Optional)
 
-Myrlin optionally integrates with [td](https://github.com/marcus/td), a minimalist CLI task manager built for AI agent workflows. When `td` is installed and initialized in a repo, Myrlin surfaces its issues directly in the docs panel and sidebar — no context-switching to the terminal.
+Workbook optionally integrates with [td](https://github.com/marcus/td), a minimalist CLI task manager built for AI agent workflows. When `td` is installed and initialized in a repo, Workbook surfaces its issues directly in the docs panel and sidebar — no context-switching to the terminal.
 
 **Install td:**
 ```bash
@@ -242,7 +242,7 @@ Real-time warnings when two or more running sessions are editing the same files.
 
 ## Full Feature List
 
-A comprehensive list of everything Myrlin Workbook offers today.
+A comprehensive list of everything Workbook offers today.
 
 ### Core
 
@@ -448,7 +448,7 @@ Same issue. node-pty is compiling. If it fails, install the C++ build tools firs
 
 **The killer feature.** Right-click any running Claude session, select "Spinoff Tasks..." and AI extracts actionable tasks from the conversation. Each task gets a pre-filled creation form with context, relevant files, and acceptance criteria. Confirm, and each task spins off to its own worktree branch with a structured context handoff document -- not a raw conversation dump, but a spec (current state, desired state, file inventory, constraints). Tasks appear on the kanban board, run in parallel on isolated branches, and report back with PRs when done.
 
-No other tool extracts tasks from a running session's conversation. Cursor spawns agents from issues. Copilot Workspace goes issue-to-PR. Devin works sequentially. Myrlin is the first to let you take an in-progress conversation, break it into parallel autonomous tasks, and orchestrate them from a kanban board -- all with proper context engineering so each agent knows exactly what to build without the parent's full history polluting its context window.
+No other tool extracts tasks from a running session's conversation. Cursor spawns agents from issues. Copilot Workspace goes issue-to-PR. Devin works sequentially. Workbook is the first to let you take an in-progress conversation, break it into parallel autonomous tasks, and orchestrate them from a kanban board -- all with proper context engineering so each agent knows exactly what to build without the parent's full history polluting its context window.
 
 ### Coming Soon
 
@@ -487,20 +487,20 @@ No other tool extracts tasks from a running session's conversation. Cursor spawn
 
 ## td vs Built-in Kanban
 
-Myrlin's kanban board and `td` solve different problems and work well together.
+Workbook's kanban board and `td` solve different problems and work well together.
 
-| | Myrlin Kanban | td |
+| | Workbook Kanban | td |
 |---|---|---|
-| **Lives in** | Myrlin's state store | `.todos/` directory in the repo |
+| **Lives in** | Workbook's state store | `.todos/` directory in the repo |
 | **Follows git?** | No | Yes — committed alongside code |
-| **AI agent access** | Via Myrlin GUI | Via `td` CLI in any terminal |
+| **AI agent access** | Via Workbook GUI | Via `td` CLI in any terminal |
 | **Session isolation** | No | Yes — implementer can't approve own work |
 | **Handoff structured state** | No | Yes — `td handoff --done / --remaining / --decision` |
-| **Worktree per task** | Yes (Myrlin creates it) | Via Myrlin's "→ Worktree" button |
+| **Worktree per task** | Yes (Workbook creates it) | Via Workbook's "→ Worktree" button |
 | **PR tracking** | Yes (via gh) | No |
 | **Cross-context memory** | No | Yes — designed for AI agent workflows |
 
-**Use Myrlin's kanban** to orchestrate worktrees, track PR state, manage dependencies, and coordinate parallel agents at the project level.
+**Use Workbook's kanban** to orchestrate worktrees, track PR state, manage dependencies, and coordinate parallel agents at the project level.
 
 **Use td** inside those worktrees to track granular sub-tasks, log decisions, and hand off structured context to the next agent session — especially useful when a task spans multiple context windows or requires a review step by a separate session.
 

@@ -465,7 +465,7 @@ app.get('/api/mobile/sync', requireAuth, (req, res) => {
 
   res.json({
     server: {
-      name: state.settings?.serverName || 'Myrlin Workbook',
+      name: state.settings?.serverName || 'Workbook',
       version: require('../../package.json').version,
       uptime: Math.floor(process.uptime()),
     },

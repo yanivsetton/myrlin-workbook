@@ -162,7 +162,7 @@ server = startServer(port, host);
 
 const startupToken = generateStartupToken();
 const authUrl = `http://${host}:${port}?token=${encodeURIComponent(startupToken)}`;
-console.log(`Genly Workbook running at ${authUrl}`);
+console.log(`Workbook running at ${authUrl}`);
 console.log('Press Ctrl+C to stop.');
 
 // Snapshot frontend files as "last known good" on successful start

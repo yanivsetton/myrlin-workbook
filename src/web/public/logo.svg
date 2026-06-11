@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="pages" x1="-312" y1="0" x2="312" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#cba6f7"/>
+      <stop offset="1" stop-color="#89b4fa"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(512,512)">
+  <g transform="translate(0,22)">
+    <g transform="skewY(8)">
+      <path d="M -42 -165 H -268 Q -312 -165 -312 -121 V 121 Q -312 165 -268 165 H -42 Q -28 165 -28 151 V -151 Q -28 -165 -42 -165 Z" fill="url(#pages)"/>
+      <rect x="-262" y="-92" width="180" height="26" rx="13" fill="#1e1e2e" opacity="0.32"/>
+      <rect x="-262" y="-22" width="138" height="26" rx="13" fill="#1e1e2e" opacity="0.32"/>
+      <rect x="-262" y="48" width="160" height="26" rx="13" fill="#1e1e2e" opacity="0.32"/>
+    </g>
+    <g transform="skewY(-8)">
+      <path d="M 42 -165 H 268 Q 312 -165 312 -121 V 121 Q 312 165 268 165 H 42 Q 28 165 28 151 V -151 Q 28 -165 42 -165 Z" fill="url(#pages)"/>
+      <rect x="78" y="-92" width="58" height="26" rx="13" fill="#1e1e2e" opacity="0.32"/>
+      <rect x="154" y="-99" width="36" height="40" rx="7" fill="#a6e3a1"></rect>
+    </g>
+  </g></g>
+</svg>
