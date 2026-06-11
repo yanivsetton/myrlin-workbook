@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Myrlin Mobile",
+    "name": "Workbook Mobile",
     "slug": "myrlin-mobile",
     "version": "0.1.0",
     "orientation": "portrait",
@@ -17,11 +17,11 @@
       "bundleIdentifier": "io.myrlin.workbook",
       "buildNumber": "1",
       "infoPlist": {
-        "NSCameraUsageDescription": "Myrlin uses your camera to scan QR codes for server pairing.",
-        "NSMicrophoneUsageDescription": "Myrlin uses your microphone for voice commands in the terminal.",
-        "NSPhotoLibraryUsageDescription": "Myrlin lets you upload images to Claude Code sessions.",
-        "NSFaceIDUsageDescription": "Myrlin uses Face ID to secure access to your sessions.",
-        "NSLocalNetworkUsageDescription": "Myrlin connects to your local Myrlin server on your network.",
+        "NSCameraUsageDescription": "Workbook uses your camera to scan QR codes for server pairing.",
+        "NSMicrophoneUsageDescription": "Workbook uses your microphone for voice commands in the terminal.",
+        "NSPhotoLibraryUsageDescription": "Workbook lets you upload images to Claude Code sessions.",
+        "NSFaceIDUsageDescription": "Workbook uses Face ID to secure access to your sessions.",
+        "NSLocalNetworkUsageDescription": "Workbook Mobile connects to your local Workbook server on your network.",
         "NSBonjourServices": ["_myrlin._tcp"]
       },
       "entitlements": {
