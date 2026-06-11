@@ -300,6 +300,12 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Top-level /healthz alias for load balancers and the systemd watchdog.
+// Plain text + 200 so an LB health check stays cheap and unambiguous.
+app.get('/healthz', (req, res) => {
+  res.type('text/plain').send('ok');
+});
+
 // ─── Fallback/Backup Endpoints ──────────────────────────────
 
 app.get('/api/fallback/status', requireAuth, (req, res) => {
